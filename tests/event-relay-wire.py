@@ -2,10 +2,14 @@
 
 import argparse
 import base64
+from contextlib import closing
 import hashlib
+from html.parser import HTMLParser
+from http.client import HTTPSConnection
 import json
 import ssl
 import time
+from urllib.parse import urljoin, urlsplit
 
 from coincurve import PrivateKey
 from websockets.sync.client import connect
@@ -81,6 +85,57 @@ def assert_idle(ws):
     raise AssertionError(f"unexpected Nostr frame: {unexpected!r}")
 
 
+class BundleAssets(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.scripts = []
+        self.stylesheets = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "script" and attrs.get("src"):
+            self.scripts.append(attrs["src"])
+        if tag == "link" and attrs.get("href"):
+            rel = (attrs.get("rel") or "").split()
+            if "stylesheet" in rel:
+                self.stylesheets.append(attrs["href"])
+            if "modulepreload" in rel:
+                self.scripts.append(attrs["href"])
+
+
+def fetch(edge, path, content_types):
+    edge.request("GET", path)
+    response = edge.getresponse()
+    assert response.status == 200, (path, response.status)
+    content_type = response.headers.get_content_type()
+    assert content_type in content_types, (path, content_type)
+    body = response.read()
+    assert body, f"empty response for {path}"
+    return body
+
+
+def check_web(relay_url, tls):
+    relay = urlsplit(relay_url)
+    origin = f"https://{relay.netloc}/"
+    with closing(HTTPSConnection(relay.hostname, relay.port, context=tls, timeout=10)) as edge:
+        page = fetch(edge, "/", {"text/html"}).decode("utf-8")
+        assert "BitChat Local Event" in page
+        assets = BundleAssets()
+        assets.feed(page)
+        assets.close()
+        assert assets.scripts and assets.stylesheets, "the packaged page must link JS and CSS"
+        for links, content_types in (
+            (assets.scripts, {"text/javascript", "application/javascript"}),
+            (assets.stylesheets, {"text/css"}),
+        ):
+            for link in links:
+                asset = urlsplit(urljoin(origin, link))
+                assert asset.scheme == "https" and asset.netloc == relay.netloc, link
+                assert asset.path.startswith("/assets/"), link
+                target = asset.path + (f"?{asset.query}" if asset.query else "")
+                fetch(edge, target, content_types)
+
+
 def exercise(url, event_id, tls, empty):
     # Fixed disposable app keys let the reset phase reconnect as the same identities.
     sender, recipient, observer = (PrivateKey(number.to_bytes(32, "big")) for number in (4, 5, 6))
@@ -144,8 +199,12 @@ def main():
     parser.add_argument("event_id")
     parser.add_argument("ca")
     parser.add_argument("--empty", action="store_true")
+    parser.add_argument("--check-web", action="store_true",
+                        help="fetch the packaged web entry point and its JS/CSS over trusted HTTPS")
     args = parser.parse_args()
     tls = ssl.create_default_context(cafile=args.ca)
+    if args.check_web:
+        check_web(args.url, tls)
     exercise(args.url, args.event_id, tls, args.empty)
 
 

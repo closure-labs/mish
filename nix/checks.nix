@@ -429,7 +429,6 @@ lib.genAttrs linuxSystems (
             touch "$out"
           '';
       event-relay-vm = import ../tests/event-relay.nix { inherit pkgs self; };
-      event-web = import ./event-web-check.nix { inherit pkgs; };
       mesh-services-vm = import ../tests/mesh-services.nix { inherit pkgs self; };
       vm-smoke = import ../tests/appliance.nix { inherit pkgs self; };
     };

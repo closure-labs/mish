@@ -94,10 +94,9 @@ pkgs.testers.nixosTest {
     gateway.succeed("ss -H -ltn 'sport = :7684' | grep '127.0.0.1:7684'")
     client.fail("curl -sS --max-time 2 http://${hostName}:7684/")
     client.fail("curl -sS --max-time 2 https://${hostName}/relay")
-    client.wait_until_succeeds("curl -fsS --max-time 2 --cacert /run/event-ca.pem https://${hostName}/ | grep 'BitChat Local Event'")
     client.fail("curl -sS --max-time 2 --cacert /run/event-ca.pem https://192.168.17.2/relay")
     gateway.fail("runuser -u nobody -- curl -fsS --unix-socket /run/mish-event/hook/gateway.sock http://localhost/status")
-    client.succeed("${wire}")
+    client.succeed("${wire} --check-web")
 
     gateway.succeed("mish-event reset")
     gateway.succeed("! mountpoint -q /run/mish-event")

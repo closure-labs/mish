@@ -87,7 +87,7 @@ jobs:
             printf '| Shared policy and all-system evaluation | %s |\n| Native package and checks | %s |\n' "$EVALUATION_RESULT" "$NATIVE_RESULT"
             printf '\nNative package checks run Rust tests, rustfmt, and clippy with warnings denied.\n'
             if [ "$SYSTEM" = x86_64-linux ]; then
-              printf '\nNative checks include the appliance and event VMs, the two-relay simulated backhaul, and the local event Chromium smoke test.\n'
+              printf '\nNative checks include the appliance and event VMs, terminal HTTPS and signed Nostr wire tests, and the two-relay simulated backhaul.\n'
             fi
             printf '\nImage realization and physical hardware acceptance are separate gates.\n'
             printf 'Signed Cachix substitutes may reuse exact package and check derivations. See validation-manifest.json for output identities.\n'
