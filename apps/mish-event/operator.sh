@@ -1,3 +1,11 @@
+relay_socket=/run/mish-event/hook/gateway.sock
+gateway_status=/run/mish-event/gateway/status.json
+
+relay_status() {
+  curl --fail --silent --show-error --max-time 3 \
+    --unix-socket "$relay_socket" http://localhost/status
+}
+
 case "${1-}" in
   start)
     [[ $# -eq 1 ]] || exit 2
@@ -23,20 +31,60 @@ case "${1-}" in
       exit 2
     fi
     ;;
+  preflight)
+    [[ $# -eq 1 || ( $# -eq 2 && $2 == --json ) ]] || exit 2
+    shift
+    exec "$MISH_EVENT_PREFLIGHT" check --config "$MISH_EVENT_PREFLIGHT_CONFIG" "$@"
+    ;;
+  compare-sites)
+    shift
+    exec "$MISH_EVENT_PREFLIGHT" compare "$@"
+    ;;
   status)
-    [[ $# -eq 1 ]] || exit 2
-    systemctl show mish-event.target -p ActiveState -p SubState
-    if [[ -S /run/mish-event/hook/gateway.sock ]]; then
-      curl --fail --silent --show-error --max-time 3 \
-        --unix-socket /run/mish-event/hook/gateway.sock http://localhost/status
-      echo
-    fi
-    if [[ -f /run/mish-event/gateway/status.json ]]; then
-      cat /run/mish-event/gateway/status.json
+    if [[ $# -eq 2 && $2 == --json ]]; then
+      unit=$(systemctl show mish-event.target -p ActiveState -p SubState \
+        | jq -Rn '[inputs | split("=") | {key: .[0], value: .[1]}] | from_entries')
+      relay=null
+      backhaul=null
+      if [[ -S $relay_socket ]]; then
+        relay=$(relay_status)
+      fi
+      if [[ -f $gateway_status ]]; then
+        backhaul=$(cat "$gateway_status")
+      fi
+      jq -n --slurpfile enrollment "$MISH_EVENT_ENROLLMENT" \
+        --argjson observedAt "$(date +%s)" --argjson unit "$unit" \
+        --argjson relay "$relay" --argjson backhaul "$backhaul" \
+        '{observed_at: $observedAt, event: $enrollment[0], unit: $unit, relay: $relay, backhaul: $backhaul}'
+    elif [[ $# -eq 1 ]]; then
+      systemctl show mish-event.target -p ActiveState -p SubState
+      if [[ -S $relay_socket ]]; then
+        relay_status
+        echo
+      fi
+      if [[ -f $gateway_status ]]; then
+        cat "$gateway_status"
+      fi
+    else
+      exit 2
     fi
     ;;
+  radio-status)
+    [[ $# -eq 1 ]] || exit 2
+    if [[ -z ${MISH_EVENT_RADIO_STATUS-} ]]; then
+      echo 'The Local Event Reticulum backhaul is disabled.' >&2
+      exit 1
+    fi
+    radio_pid=$(systemctl show mish-event-radio.service -p MainPID --value)
+    if ! [[ $radio_pid =~ ^[1-9][0-9]*$ ]]; then
+      echo 'The Local Event Reticulum daemon is inactive.' >&2
+      exit 1
+    fi
+    exec timeout --kill-after=1s 5s nsenter --target "$radio_pid" --net -- \
+      runuser -u mish-event-bridge -- "$MISH_EVENT_RADIO_STATUS" --config "$MISH_EVENT_RADIO_CONFIG"
+    ;;
   *)
-    echo 'Usage: mish-event {start|stop|reset|enroll [--json]|status}' >&2
+    echo 'Usage: mish-event {start|stop|reset|enroll [--json]|preflight [--json]|compare-sites A B [--json]|status [--json]|radio-status}' >&2
     exit 2
     ;;
 esac

@@ -279,6 +279,35 @@ def unpack_event(settings, payload, now):
     return event_id, event, expired
 
 
+@dataclass
+class ReceiptLatency:
+    samples: int = 0
+    total_ns: int = 0
+    last_ns: int | None = None
+    min_ns: int | None = None
+    max_ns: int | None = None
+
+    def record(self, elapsed_ns):
+        self.samples += 1
+        self.total_ns += elapsed_ns
+        self.last_ns = elapsed_ns
+        self.min_ns = elapsed_ns if self.min_ns is None else min(self.min_ns, elapsed_ns)
+        self.max_ns = elapsed_ns if self.max_ns is None else max(self.max_ns, elapsed_ns)
+
+    def milliseconds(self):
+        values = {
+            "last": self.last_ns,
+            "min": self.min_ns,
+            "max": self.max_ns,
+            "mean": self.total_ns / self.samples if self.samples else None,
+        }
+        milliseconds = {
+            key: round(value / 1_000_000, 2) if value is not None else None
+            for key, value in values.items()
+        }
+        return {"samples": self.samples, **milliseconds}
+
+
 class ReticulumLink:
     """One link, authenticated on both sides, with one Resource in each direction."""
 
@@ -313,9 +342,13 @@ class ReticulumLink:
         self.receipts = deque(maxlen=1)
         self.outgoing = None
         self.receipt_deadline = 0.0
+        self.attempt_started_ns = None
         self.event_id = None
         self.rejected_resources = 0
         self.rejected_links = 0
+        self.transfers = Counter(attempts=0, retries=0, ack_timeouts=0,
+                                 resource_failures=0, link_interruptions=0)
+        self.receipt_latency = ReceiptLatency()
 
     def _configure_link(self, link):
         link.set_link_closed_callback(self.closed)
@@ -363,6 +396,8 @@ class ReticulumLink:
     def closed(self, link):
         with self.lock:
             if link is self.link:
+                if self.event_id is not None:
+                    self.transfers["link_interruptions"] += 1
                 self.link = None
                 self.authenticated = False
                 self.ready = False
@@ -384,6 +419,8 @@ class ReticulumLink:
                 state = RESULT_CODES.get(data[-1:])
                 event_id = data[len(ACK):-1].hex()
                 if self.event_id == event_id and state is not None:
+                    if state in ("accepted", "duplicate") and self.attempt_started_ns is not None:
+                        self.receipt_latency.record(time.monotonic_ns() - self.attempt_started_ns)
                     self.receipts.append((event_id, state))
                     self.event_id = None
                     self.outgoing = None
@@ -431,7 +468,7 @@ class ReticulumLink:
         with self.lock:
             return self.ready and self.event_id is None and now >= self.send_at
 
-    def send(self, event_id, payload, now, deadline):
+    def send(self, event_id, payload, now, deadline, *, retry=False):
         with self.lock:
             if not self.can_send(now) or len(payload) > MAX_RESOURCE_BYTES:
                 return
@@ -442,11 +479,17 @@ class ReticulumLink:
                 payload, self.link, advertise=False, auto_compress=False,
                 timeout=self.settings.resource_timeout_seconds, callback=self.sent,
             )
+            # ACKs name only the event. A retry cannot distinguish its own
+            # receipt from a delayed ACK for the previous attempt.
+            self.attempt_started_ns = None if retry else time.monotonic_ns()
+            self.transfers["attempts"] += 1
+            self.transfers["retries"] += int(retry)
             self.outgoing.advertise()
 
     def sent(self, resource):
         with self.lock:
             if resource is self.outgoing and resource.status != self.rns.Resource.COMPLETE:
+                self.transfers["resource_failures"] += 1
                 self.outgoing = None
                 self.event_id = None
 
@@ -463,13 +506,27 @@ class ReticulumLink:
         with self.lock:
             return self.receipts.popleft() if self.receipts else None
 
+    def status(self):
+        with self.lock:
+            return {
+                "peer_connected": self.ready,
+                "peer_rejected_resources": self.rejected_resources,
+                "peer_rejected_links": self.rejected_links,
+                "peer_transfers_since_start": {
+                    **self.transfers,
+                    "receipt_latency_ms": self.receipt_latency.milliseconds(),
+                },
+            }
+
     def tick(self, now):
         with self.lock:
             if self.event_id is not None and now >= self.receipt_deadline:
-                if self.outgoing is not None:
-                    self.outgoing.cancel()
+                self.transfers["ack_timeouts"] += 1
+                resource = self.outgoing
                 self.outgoing = None
                 self.event_id = None
+                if resource is not None:
+                    resource.cancel()
             if self.incoming_hash is not None and now >= self.incoming_deadline:
                 if self.incoming_resource is not None:
                     self.incoming_resource.cancel()
@@ -597,7 +654,8 @@ class Gateway:
             if event is not None:
                 self.outbox.attempted(event, now)
                 self.transport.send(event.event_id, pack_event(self.settings.scope, event),
-                                    monotonic, monotonic + event.deadline - now)
+                                    monotonic, monotonic + event.deadline - now,
+                                    retry=event.attempts > 0)
 
     def write_status(self, now):
         status = {
@@ -607,9 +665,7 @@ class Gateway:
             "feed_cursor": self.outbox.cursor,
             "congested": self.congested,
             "relay_available": self.relay_available,
-            "peer_connected": self.transport.ready,
-            "peer_rejected_resources": self.transport.rejected_resources,
-            "peer_rejected_links": self.transport.rejected_links,
+            **self.transport.status(),
             "expired": now >= self.settings.expires_at,
             "counters_since_start": dict(self.counters),
         }
@@ -626,12 +682,24 @@ def make_identity(rns, path):
     print(identity.hash.hex())
 
 
+def load_identity(rns, path):
+    if not path.is_file():
+        raise ValueError("Reticulum gateway identity must be a regular file")
+    key_size = rns.Identity.KEYSIZE // 8
+    with path.open("rb") as source:
+        private_key = source.read(key_size + 1)
+    if len(private_key) != key_size:
+        raise ValueError("invalid Reticulum gateway identity size")
+    identity = rns.Identity.from_bytes(private_key)
+    if identity is None:
+        raise ValueError("invalid Reticulum gateway identity")
+    return identity
+
+
 def run(settings, rns):
     if time.time() >= settings.expires_at:
         return
-    identity = rns.Identity.from_file(os.fspath(settings.identity_path))
-    if identity is None:
-        raise ValueError("invalid Reticulum gateway identity")
+    identity = load_identity(rns, settings.identity_path)
     network = rns.Reticulum(configdir=os.fspath(settings.reticulum_config_dir),
                             require_shared_instance=True, loglevel=rns.LOG_WARNING)
     if not network.is_connected_to_shared_instance:
@@ -665,12 +733,16 @@ def main():
     options = parser.add_mutually_exclusive_group(required=True)
     options.add_argument("--config", type=Path)
     options.add_argument("--make-identity", type=Path)
+    options.add_argument("--inspect-identity", type=Path,
+                         help="print the public hash of an existing Reticulum gateway identity")
     args = parser.parse_args()
     import RNS
 
     try:
         if args.make_identity:
             make_identity(RNS, args.make_identity)
+        elif args.inspect_identity:
+            print(load_identity(RNS, args.inspect_identity).hash.hex())
         else:
             run(Settings.load(args.config), RNS)
     except (OSError, sqlite3.Error, SystemError, ValueError, TypeError, KeyError) as error:
