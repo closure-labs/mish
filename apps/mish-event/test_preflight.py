@@ -200,6 +200,23 @@ class ComparisonTests(unittest.TestCase):
         self.site_b["backhaul"].update(tx_power_dbm=14, short_airtime_percent=3, long_airtime_percent=1)
         self.assertTrue(preflight.compare_sites(self.site_a, self.site_b)["ok"])
 
+    def test_matching_sites_must_still_use_supported_radio_frequency_and_bandwidth(self):
+        for field, label, low, high in (
+            ("frequency_hz", "frequency", 137_000_000, 3_000_000_000),
+            ("bandwidth_hz", "bandwidth", 7_800, 1_625_000),
+        ):
+            for value in (low - 1, low, high, high + 1):
+                with self.subTest(field=field, value=value):
+                    site_a = site_report(IDENTITY_A, IDENTITY_B)
+                    site_b = site_report(IDENTITY_B, IDENTITY_A)
+                    for site in (site_a, site_b):
+                        site["backhaul"][field] = value
+                    if low <= value <= high:
+                        self.assertTrue(preflight.compare_sites(site_a, site_b)["ok"])
+                    else:
+                        with self.assertRaisesRegex(preflight.CheckError, f"LoRa {label}"):
+                            preflight.compare_sites(site_a, site_b)
+
     def test_reports_all_pair_mismatches(self):
         self.site_b["event_id"] = "other-event"
         self.site_b["backhaul"].update(peer_identity="c" * 32, frequency_hz=868000000)

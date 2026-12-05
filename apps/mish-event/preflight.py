@@ -189,9 +189,10 @@ def radio_fields(document):
     fields = {key: document.get(key) for key in (*PHY_FIELDS,
         "tx_power_dbm", "short_airtime_percent", "long_airtime_percent",
     )}
-    if not all(type(fields[key]) is int and fields[key] > 0 for key in ("frequency_hz", "bandwidth_hz")):
-        raise CheckError("Set positive LoRa frequency and bandwidth in Hz.")
+    # Reticulum 1.2.9 checks these driver limits before opening the modem.
     for key, label, low, high in (
+        ("frequency_hz", "frequency in Hz", 137_000_000, 3_000_000_000),
+        ("bandwidth_hz", "bandwidth in Hz", 7_800, 1_625_000),
         ("spreading_factor", "spreading factor", 5, 12),
         ("coding_rate", "coding rate", 5, 8),
         ("tx_power_dbm", "transmit power in dBm", 0, 22),
