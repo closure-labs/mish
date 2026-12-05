@@ -1,0 +1,151 @@
+name: Local Event clients
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - .github/workflows/local-event-clients.yml
+      - clients/prepare-client
+      - clients/*-local-event.patch
+      - clients/fixtures/**
+  workflow_dispatch:
+    inputs:
+      client:
+        description: Client to build and test
+        type: choice
+        default: all
+        options: [all, apple, android, witchat]
+permissions:
+  contents: read
+concurrency:
+  group: local-event-clients-${{ github.ref }}-${{ inputs.client || 'all' }}
+  cancel-in-progress: true
+
+jobs:
+  apple:
+    name: Apple (macOS tests, iOS Simulator build)
+    if: github.event_name != 'workflow_dispatch' || inputs.client == 'all' || inputs.client == 'apple'
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: permissionlesstech/bitchat
+          ref: 6ef4a260573d58ceb34b1b05806d1d78231b241c
+          path: upstream
+          persist-credentials: false
+      - name: Apply the Local Event client patch and fixture
+        run: clients/prepare-client apple upstream
+      - name: Test the Local Event profile on macOS
+        working-directory: upstream
+        run: |
+          xcodebuild -project bitchat.xcodeproj -scheme 'bitchat (macOS)' \
+            -destination 'platform=macOS,arch=arm64' \
+            -derivedDataPath "$RUNNER_TEMP/apple-derived-data" \
+            -resultBundlePath "$RUNNER_TEMP/local-event-macos.xcresult" \
+            -only-testing:bitchatTests_macOS/LocalEventProfileTests \
+            CODE_SIGNING_ALLOWED=NO test
+      - name: Build the iOS client for a generic simulator
+        working-directory: upstream
+        run: |
+          xcodebuild -project bitchat.xcodeproj -scheme 'bitchat (iOS)' \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/apple-derived-data" \
+            CODE_SIGNING_ALLOWED=NO build
+      - name: Retain the macOS test result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: local-event-apple-results
+          path: ${{ runner.temp }}/local-event-macos.xcresult
+          if-no-files-found: ignore
+          retention-days: 14
+
+  android:
+    name: Android (unit tests and debug APK)
+    if: github.event_name != 'workflow_dispatch' || inputs.client == 'all' || inputs.client == 'android'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: permissionlesstech/bitchat-android
+          ref: 20501fdfe0d56c7705c377d4a263b01d8f38eeeb
+          path: upstream
+          persist-credentials: false
+      - name: Apply the Local Event client patch and fixture
+        run: clients/prepare-client android upstream
+      - uses: actions/setup-java@03ad4de0992f5dab5e18fcb136590ce7c4a0ac95
+        with:
+          distribution: temurin
+          java-version: '21.0.11+10.0.LTS'
+      - uses: gradle/actions/setup-gradle@3f131e8634966bd73d06cc69884922b02e6faf92
+        with:
+          cache-read-only: false
+      - name: Ensure the Android 37 SDK and build tools are installed
+        shell: bash
+        run: |
+          if [[ ! -f "$ANDROID_HOME/platforms/android-37.0/android.jar" ||
+                ! -x "$ANDROID_HOME/build-tools/37.0.0/apksigner" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+              'platforms;android-37.0' 'build-tools;37.0.0'
+          fi
+      - name: Verify native inputs, test and assemble the debug APK
+        working-directory: upstream
+        shell: bash
+        run: |
+          tools/arti-build/verify-checksums.sh
+          ./gradlew :app:testDebugUnitTest --tests com.bitchat.android.nostr.LocalEventNip17Test :app:assembleDebug
+      - name: Retain Android build and test results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: local-event-android-debug
+          path: |
+            upstream/app/build/outputs/apk/debug/*.apk
+            upstream/app/build/test-results/testDebugUnitTest/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  witchat:
+    name: Witchat (Windows tests and executable)
+    if: github.event_name != 'workflow_dispatch' || inputs.client == 'all' || inputs.client == 'witchat'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - name: Keep LF line endings for patch application
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: BarefootJoey/witchat
+          ref: 905f17d322752554e077a5a0e774555c38417e50
+          path: upstream
+          persist-credentials: false
+      - name: Apply the Local Event client patch and fixture
+        shell: bash
+        run: clients/prepare-client witchat upstream
+      - name: Install the Rust toolchain
+        run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Test the Local Event protocol on Windows
+        working-directory: upstream
+        run: cargo +1.95.0 test --locked -p witchat-nostr local_event
+      - name: Build the Windows event client
+        working-directory: upstream
+        run: cargo +1.95.0 build --locked -p witchat-app --bin witchat
+      - name: Retain the Windows event executable
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: local-event-witchat-windows
+          path: upstream/target/debug/witchat.exe
+          if-no-files-found: error
+          retention-days: 14

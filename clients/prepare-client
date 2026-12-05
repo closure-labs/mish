@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# != 2 ]]; then
+    printf 'Usage: %s apple|android|witchat /path/to/checkout\n' "${0##*/}" >&2
+    exit 2
+fi
+
+client=$1
+checkout=$2
+case "$client" in
+    apple)
+        revision=6ef4a260573d58ceb34b1b05806d1d78231b241c
+        resources=bitchatTests/Nostr/Fixtures
+        ;;
+    android)
+        revision=20501fdfe0d56c7705c377d4a263b01d8f38eeeb
+        resources=app/src/test/resources
+        ;;
+    witchat)
+        revision=905f17d322752554e077a5a0e774555c38417e50
+        resources=crates/witchat-nostr/tests/fixtures
+        ;;
+    *)
+        printf 'Unknown client: %s\n' "$client" >&2
+        exit 2
+        ;;
+esac
+
+checkout=$(git -C "$checkout" rev-parse --show-toplevel)
+current=$(git -C "$checkout" rev-parse --verify HEAD)
+if [[ "$current" != "$revision" ]]; then
+    printf 'Expected %s checkout at %s, found %s\n' "$client" "$revision" "$current" >&2
+    exit 1
+fi
+
+patch_dir=$(cd -- "$(dirname "$0")" && pwd -P)
+patch="$patch_dir/$client-local-event.patch"
+source_fixture="$patch_dir/fixtures/local-event-v1.json"
+target_fixture="$checkout/$resources/local-event-v1.json"
+
+if [[ -e "$target_fixture" ]] && ! cmp -s "$source_fixture" "$target_fixture"; then
+    printf 'The checkout already contains a different local-event-v1.json fixture.
+' >&2
+    exit 1
+fi
+
+git -C "$checkout" apply --check "$patch"
+git -C "$checkout" apply "$patch"
+mkdir -p "$checkout/$resources"
+cp "$source_fixture" "$target_fixture"

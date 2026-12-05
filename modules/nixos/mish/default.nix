@@ -17,10 +17,18 @@ in
     ./matrix.nix
     ./openziti.nix
     ./radio.nix
+    ./relay.nix
   ];
 
   options.services.mish = {
     enable = lib.mkEnableOption "the Mish alpha appliance control plane";
+
+    coordinator.enable = lib.mkOption {
+      type = lib.types.bool;
+      default = cfg.enable && !cfg.relay.enable;
+      defaultText = lib.literalExpression "config.services.mish.enable && !config.services.mish.relay.enable";
+      description = "Run the legacy Mish coordinator. Its data is retained when this service is disabled.";
+    };
 
     package = lib.mkOption {
       type = lib.types.package;

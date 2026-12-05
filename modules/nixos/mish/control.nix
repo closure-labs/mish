@@ -93,8 +93,12 @@ let
   renderedConfig = pkgs.writeText "mish-config.json" (builtins.toJSON configJson);
 in
 {
-  config = lib.mkIf cfg.enable {
+  config = lib.mkIf cfg.coordinator.enable {
     assertions = [
+      {
+        assertion = cfg.enable;
+        message = "The legacy Mish coordinator requires services.mish.enable.";
+      }
       {
         assertion =
           cfg.localAccess.tlsMode != "external"

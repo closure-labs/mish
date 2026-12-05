@@ -178,6 +178,29 @@ lib.genAttrs linuxSystems (
           system
           ;
       };
+      event-relay-config = import ./event-relay-check.nix {
+        inherit
+          pkgs
+          lib
+          self
+          system
+          ;
+      };
+      event-gateway =
+        pkgs.runCommand "mish-event-gateway-check"
+          {
+            nativeBuildInputs = [
+              pkgs.python3
+              pkgs.mish-event-gateway
+            ];
+            PYTHONDONTWRITEBYTECODE = "1";
+          }
+          ''
+            mish-event-gateway --make-identity "$TMPDIR/reticulum-identity" | grep -E '^[0-9a-f]{32}$'
+            test "$(stat -c '%a' "$TMPDIR/reticulum-identity")" = 600
+            python -m unittest discover -s ${../apps/mish-event} -p test_gateway.py -v
+            touch "$out"
+          '';
       mesh-services = import ./mesh-services-check.nix {
         inherit
           pkgs
@@ -386,6 +409,26 @@ lib.genAttrs linuxSystems (
           '';
     };
     x86Checks = lib.optionalAttrs (system == "x86_64-linux") {
+      event-backhaul =
+        pkgs.runCommand "mish-event-backhaul-check"
+          {
+            nativeBuildInputs = [
+              (pkgs.python3.withPackages (ps: [
+                ps.coincurve
+                ps.rns
+                ps.websockets
+              ]))
+            ];
+          }
+          ''
+            mkdir -p test/apps/mish-event test/tests
+            cp ${../apps/mish-event/gateway.py} test/apps/mish-event/gateway.py
+            cp ${../tests/event-backhaul.py} test/tests/event-backhaul.py
+            cp ${../tests/event-relay-wire.py} test/tests/event-relay-wire.py
+            python test/tests/event-backhaul.py ${pkgs.mish-event-relay}/bin/nostr-rs-relay
+            touch "$out"
+          '';
+      event-relay-vm = import ../tests/event-relay.nix { inherit pkgs self; };
       mesh-services-vm = import ../tests/mesh-services.nix { inherit pkgs self; };
       vm-smoke = import ../tests/appliance.nix { inherit pkgs self; };
     };
