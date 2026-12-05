@@ -1,0 +1,1612 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 7f0ce2e..8f9d12b 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -30,7 +30,7 @@ config = { version = "0.12", features = ["toml"] }
+ bitcoin_hashes = { version = "0.10", features = ["serde"] }
+ secp256k1 = {version = "0.21", features = ["rand", "rand-std", "serde", "bitcoin_hashes"] }
+ serde = { version = "1.0", features = ["derive"] }
+-serde_json = {version = "1.0", features = ["preserve_order"]}
++serde_json = {version = "1.0", features = ["preserve_order", "raw_value"]}
+ hex = "0.4"
+ rusqlite = { version = "0.26", features = ["limits","bundled","modern_sqlite", "trace"]}
+ r2d2 = "0.8"
+diff --git a/src/config.rs b/src/config.rs
+index c71cd8b..9061783 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -180,6 +180,7 @@ pub struct Logging {
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+ #[allow(unused)]
+ pub struct Settings {
++    pub mish_event: Option<crate::mish_event::MishEventConfig>,
+     pub info: Info,
+     pub diagnostics: Diagnostics,
+     pub database: Database,
+@@ -278,6 +279,7 @@ impl Settings {
+ impl Default for Settings {
+     fn default() -> Self {
+         Settings {
++            mish_event: None,
+             info: Info {
+                 relay_url: None,
+                 name: Some("Unnamed nostr-rs-relay".to_owned()),
+diff --git a/src/conn.rs b/src/conn.rs
+index 107b9e0..932ec77 100644
+--- a/src/conn.rs
++++ b/src/conn.rs
+@@ -157,8 +157,18 @@ impl ClientConn {
+     }
+ 
+     pub fn authenticate(&mut self, event: &Event, relay_url: &str) -> Result<()> {
++        self.authenticate_for_relay(event, relay_url, false)
++    }
++
++    pub(crate) fn authenticate_for_relay(
++        &mut self,
++        event: &Event,
++        relay_url: &str,
++        exact_url: bool,
++    ) -> Result<()> {
+         match &self.auth {
+             Challenge(_) => (),
++            AuthPubkey(_) if exact_url => return Err(Error::AuthFailure),
+             AuthPubkey(_) => {
+                 // already authenticated
+                 return Ok(());
+@@ -181,6 +191,12 @@ impl ClientConn {
+                     return Err(Error::AuthFailure);
+                 }
+ 
++                if exact_url && (!event.content.is_empty()
++                    || crate::mish_event::single_tag(event, "relay") != Some(relay_url)
++                    || crate::mish_event::single_tag(event, "challenge").is_none())
++                {
++                    return Err(Error::AuthFailure);
++                }
+                 let mut challenge: Option<&str> = None;
+                 let mut relay: Option<&str> = None;
+ 
+diff --git a/src/db.rs b/src/db.rs
+index ee31735..2c50df3 100644
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -34,6 +34,7 @@ pub struct SubmittedEvent {
+     pub origin: Option<String>,
+     pub user_agent: Option<String>,
+     pub auth_pubkey: Option<Vec<u8>>,
++    pub(crate) mish_receipt: Option<tokio::sync::oneshot::Sender<crate::mish_event::Admission>>,
+ }
+ 
+ /// Database file
+@@ -99,7 +100,7 @@ async fn build_postgres_pool(settings: &Settings, metrics: NostrMetrics) -> Post
+ }
+ 
+ /// Spawn a database writer that persists events to the `SQLite` store.
+-pub async fn db_writer(
++pub(crate) async fn db_writer(
+     repo: Arc<dyn NostrRepo>,
+     settings: Settings,
+     mut event_rx: tokio::sync::mpsc::Receiver<SubmittedEvent>,
+@@ -107,6 +108,7 @@ pub async fn db_writer(
+     metadata_tx: tokio::sync::broadcast::Sender<Event>,
+     payment_tx: tokio::sync::broadcast::Sender<PaymentMessage>,
+     mut shutdown: tokio::sync::broadcast::Receiver<()>,
++    mish_state: Option<Arc<crate::mish_event::State>>,
+ ) -> Result<()> {
+     // are we performing NIP-05 checking?
+     let nip05_active = settings.verified_users.is_active();
+@@ -163,6 +165,23 @@ pub async fn db_writer(
+         let subm_event = next_event.unwrap();
+         let event = subm_event.event;
+         let notice_tx = subm_event.notice_tx;
++        if let Some(state) = &mish_state {
++            let result = if lim_opt.as_ref().is_some_and(|limit| limit.check().is_err()) {
++                state.record_rejection();
++                crate::mish_event::Admission::Rejected("admission-rate", true)
++            } else {
++                state.admit(event.clone(), subm_event.mish_receipt.is_some()).await
++            };
++            if matches!(result, crate::mish_event::Admission::Accepted) {
++                bcast_tx.send(event.clone()).ok();
++            }
++            if let Some(receipt) = subm_event.mish_receipt {
++                receipt.send(result).ok();
++            } else {
++                notice_tx.try_send(result.notice(event.id)).ok();
++            }
++            continue;
++        }
+ 
+         // Check that event kind isn't blacklisted
+         let kinds_blacklist = &settings.limits.event_kind_blacklist.clone();
+diff --git a/src/info.rs b/src/info.rs
+index b8ac975..cbe7ab6 100644
+--- a/src/info.rs
++++ b/src/info.rs
+@@ -73,6 +73,9 @@ impl From<Settings> for RelayInfo {
+             supported_nips.sort();
+         }
+ 
++        if c.mish_event.is_some() {
++            supported_nips = vec![1, 11, 17, 42];
++        }
+         let i = c.info;
+         let p = c.pay_to_relay;
+ 
+diff --git a/src/lib.rs b/src/lib.rs
+index 0d0a5f7..00fb4e2 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -7,6 +7,7 @@ pub mod delegation;
+ pub mod error;
+ pub mod event;
+ pub mod info;
++mod mish_event;
+ pub mod nauthz;
+ pub mod nip05;
+ pub mod notice;
+diff --git a/src/main.rs b/src/main.rs
+index feadf2c..bd19f61 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -58,7 +58,9 @@ fn main() {
+     });
+ 
+     // setup tracing
+-    if settings.diagnostics.tracing {
++    if settings.mish_event.is_some() {
++        tracing_subscriber::fmt().with_max_level(tracing::Level::INFO).try_init().unwrap();
++    } else if settings.diagnostics.tracing {
+         // enable tracing with tokio-console
+         ConsoleLayer::builder().with_default_env().init();
+     } else {
+@@ -101,9 +103,10 @@ fn main() {
+     // stopgap to shutdown the relay when it is used as a library.
+     let (_, ctrl_rx): (MpscSender<()>, MpscReceiver<()>) = syncmpsc::channel();
+     // run this in a new thread
+-    let handle = thread::spawn(move || {
+-        let _svr = start_server(&settings, ctrl_rx);
+-    });
++    let handle = thread::spawn(move || start_server(&settings, ctrl_rx));
+     // block on nostr thread to finish.
+-    handle.join().unwrap();
++    if let Err(error) = handle.join().unwrap() {
++        eprintln!("Relay startup failed: {error}");
++        std::process::exit(1);
++    }
+ }
+diff --git a/src/mish_event.rs b/src/mish_event.rs
+new file mode 100644
+index 0000000..794d685
+--- /dev/null
++++ b/src/mish_event.rs
+@@ -0,0 +1,638 @@
++//! Event admission and private accepted-event feed for the Mish relay profile.
++use crate::config::Settings;
++use crate::conn::ClientConn;
++use crate::db::SubmittedEvent;
++use crate::error::{Error, Result};
++use crate::event::Event;
++use crate::notice::Notice;
++use crate::repo::sqlite::{SqliteRepo, DB_FILE};
++use crate::subscription::Subscription;
++use crate::utils::{is_lower_hex, unix_time};
++use hyper::body::HttpBody;
++use hyper::server::conn::Http;
++use hyper::service::service_fn;
++use hyper::{Body, Method, Request, Response, StatusCode};
++use rusqlite::{params, Connection, TransactionBehavior};
++use secp256k1::XOnlyPublicKey;
++use serde::{Deserialize, Serialize};
++use serde_json::{json, value::RawValue, Value};
++use std::convert::Infallible;
++use std::os::unix::fs::{FileTypeExt, PermissionsExt};
++use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++use tokio::net::UnixListener;
++use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
++use tokio::time::timeout;
++
++pub(crate) const ROOM_KIND: u64 = 20000;
++pub(crate) const DM_KIND: u64 = 1059;
++pub(crate) const EVENT_BYTES: usize = 4096;
++const BODY_BYTES: usize = 8192;
++const TEXT_BYTES: usize = 160;
++const CLOCK_SKEW_SECONDS: u64 = 15;
++const GIFT_WRAP_OFFSET_SECONDS: u64 = 2 * 24 * 60 * 60;
++
++#[derive(Debug, Clone, Deserialize, Serialize)]
++pub struct MishEventConfig {
++    pub event_id: String,
++    pub starts_at: u64,
++    pub expires_at: u64,
++    pub socket_path: PathBuf,
++    pub live_window_seconds: u64,
++    pub feed_limit: u32,
++    pub event_limit: u32,
++    pub bridge_enabled: bool,
++}
++
++impl MishEventConfig {
++    pub(crate) fn active(&self, now: u64) -> bool {
++        (self.starts_at..self.expires_at).contains(&now)
++    }
++
++    fn validate(&self, settings: &Settings) -> Result<()> {
++        let valid_id = |ch: u8| ch.is_ascii_lowercase() || ch.is_ascii_digit();
++        let url = settings
++            .info
++            .relay_url
++            .as_deref()
++            .and_then(|url| url::Url::parse(url).ok());
++        if !self.event_id.bytes().next().is_some_and(valid_id)
++            || self.event_id.len() > 63
++            || !self.event_id.bytes().all(|ch| valid_id(ch) || ch == b'-')
++            || self.starts_at >= self.expires_at
++            || !self.socket_path.is_absolute()
++            || !settings
++                .network
++                .address
++                .parse::<std::net::IpAddr>()
++                .is_ok_and(|address| address.is_loopback())
++            || !url.is_some_and(|url| {
++                url.scheme() == "wss"
++                    && url.host().is_some()
++                    && url.username().is_empty()
++                    && url.password().is_none()
++                    && url.query().is_none()
++                    && url.fragment().is_none()
++            })
++            || !settings.authorization.nip42_auth
++            || !settings.authorization.nip42_dms
++            || settings.database.engine != "sqlite"
++            || settings.database.in_memory
++            || settings.verified_users.is_active()
++            || settings.pay_to_relay.enabled
++            || !(1..=300).contains(&self.live_window_seconds)
++            || !(1..=4096).contains(&self.feed_limit)
++            || !(self.feed_limit..=16384).contains(&self.event_limit)
++        {
++            return Err(Error::CustomError(
++                "Invalid Mish relay event configuration".into(),
++            ));
++        }
++        Ok(())
++    }
++
++    fn check(&self, event: &Event, now: u64) -> std::result::Result<(), &'static str> {
++        if !self.active(now) {
++            return Err("event-closed");
++        }
++        if serde_json::to_vec(event).map_or(true, |wire| wire.len() > EVENT_BYTES) {
++            return Err("event-too-large");
++        }
++        let expiration_ok = !event
++            .tags
++            .iter()
++            .any(|tag| tag.first().is_some_and(|name| name == "expiration"))
++            || single_tag(event, "expiration")
++                .and_then(|value| value.parse::<i64>().ok())
++                .is_some_and(|timestamp| timestamp > now as i64);
++        if !is_lower_hex(&event.pubkey) || !is_lower_hex(&event.sig) || !expiration_ok {
++            return Err("invalid-event");
++        }
++        if event.created_at > now.saturating_add(CLOCK_SKEW_SECONDS) {
++            return Err("future-event");
++        }
++        match event.kind {
++            ROOM_KIND => {
++                let expected = format!("mish:{}", self.event_id);
++                if single_tag(event, "t") != Some(expected.as_str())
++                    || event
++                        .tags
++                        .iter()
++                        .any(|tag| tag.first().is_some_and(|name| name == "g"))
++                    || event.content.trim().is_empty()
++                    || event.content.len() > TEXT_BYTES
++                {
++                    return Err("invalid-room-message");
++                }
++                if event.created_at < self.starts_at.saturating_sub(CLOCK_SKEW_SECONDS)
++                    || now.saturating_sub(event.created_at) >= self.live_window_seconds
++                {
++                    return Err("room-window-elapsed");
++                }
++            }
++            DM_KIND => {
++                if !single_tag(event, "p").is_some_and(|key| {
++                    key.len() == 64 && is_lower_hex(key) && key.parse::<XOnlyPublicKey>().is_ok()
++                }) || event.content.is_empty()
++                    || event.created_at
++                        < self
++                            .starts_at
++                            .saturating_sub(GIFT_WRAP_OFFSET_SECONDS + CLOCK_SKEW_SECONDS)
++                {
++                    return Err("invalid-gift-wrap");
++                }
++            }
++            _ => return Err("unsupported-kind"),
++        }
++        Ok(())
++    }
++}
++
++pub(crate) fn single_tag<'a>(event: &'a Event, name: &str) -> Option<&'a str> {
++    let mut tags = event
++        .tags
++        .iter()
++        .filter(|tag| tag.first().is_some_and(|key| key == name));
++    let value = tags.next()?.get(1)?.as_str();
++    tags.next().is_none().then_some(value)
++}
++
++pub(crate) fn allows_read(event: &Event, conn: &ClientConn, config: &MishEventConfig) -> bool {
++    let now = unix_time();
++    config.active(now)
++        && !event.is_expired()
++        && match event.kind {
++            ROOM_KIND => now.saturating_sub(event.created_at) < config.live_window_seconds,
++            DM_KIND => conn
++                .auth_pubkey()
++                .is_some_and(|key| single_tag(event, "p") == Some(key.as_str())),
++            _ => false,
++        }
++}
++
++pub(crate) fn history_for(sub: &Subscription, auth: Option<&String>) -> Option<Subscription> {
++    let auth = auth?;
++    let mut history = sub.clone();
++    history.filters.retain_mut(|filter| {
++        if filter.limit == Some(0)
++            || filter.force_no_match
++            || filter
++                .kinds
++                .as_ref()
++                .is_some_and(|kinds| !kinds.contains(&DM_KIND))
++        {
++            return false;
++        }
++        let tags = filter.tags.get_or_insert_with(Default::default);
++        if tags.get(&'p').is_some_and(|values| !values.contains(auth)) {
++            return false;
++        }
++        tags.insert('p', [auth.clone()].into_iter().collect());
++        filter.kinds = Some(vec![DM_KIND]);
++        true
++    });
++    (!history.filters.is_empty()).then_some(history)
++}
++
++// The event journal and the upstream Nostr store share a SQLite transaction.
++// A DM and its outbound queue entry are therefore committed together, and
++// peer imports get a deduplication entry without an outbound queue entry.
++pub(crate) struct State {
++    config: MishEventConfig,
++    db: Mutex<Connection>,
++    duplicates: AtomicU64,
++    rejected: AtomicU64,
++    live_writes: AtomicU64,
++    replay_writes: AtomicU64,
++    connections: Arc<Semaphore>,
++}
++
++#[derive(Debug, Clone, Copy)]
++pub(crate) enum Admission {
++    Accepted,
++    Duplicate,
++    Rejected(&'static str, bool),
++}
++
++impl Admission {
++    pub(crate) fn notice(self, id: String) -> Notice {
++        match self {
++            Self::Accepted => Notice::saved(id),
++            Self::Duplicate => Notice::duplicate(id),
++            Self::Rejected("feed-full" | "store-full", _) => {
++                Notice::rate_limited(id, "relay at capacity")
++            }
++            Self::Rejected(reason, true) => Notice::error(id, reason),
++            Self::Rejected(reason, false) => Notice::blocked(id, reason),
++        }
++    }
++}
++
++impl State {
++    pub(crate) fn open(config: MishEventConfig, settings: &Settings) -> Result<Arc<Self>> {
++        config.validate(settings)?;
++        let mut db = Connection::open(Path::new(&settings.database.data_directory).join(DB_FILE))?;
++        db.busy_timeout(Duration::from_secs(2))?;
++        db.execute_batch("PRAGMA foreign_keys = ON;")?;
++        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
++        tx.execute_batch(
++            "CREATE TABLE IF NOT EXISTS mish_session (
++                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
++                event_id TEXT NOT NULL, starts_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
++                accepted_local INTEGER NOT NULL DEFAULT 0, accepted_peer INTEGER NOT NULL DEFAULT 0,
++                dropped_room INTEGER NOT NULL DEFAULT 0
++            );
++            CREATE TABLE IF NOT EXISTS mish_journal (
++                cursor INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT UNIQUE NOT NULL,
++                accepted_at INTEGER NOT NULL, kind INTEGER NOT NULL, expires_at INTEGER, pending_json TEXT
++            );",
++        )?;
++        tx.execute(
++            "INSERT OR IGNORE INTO mish_session(singleton, event_id, starts_at, expires_at)
++                SELECT 1, ?1, ?2, ?3 WHERE NOT EXISTS (SELECT 1 FROM event)",
++            params![config.event_id, config.starts_at, config.expires_at],
++        )?;
++        let matches: bool = tx.query_row(
++            "SELECT EXISTS(SELECT 1 FROM mish_session WHERE
++                singleton = 1 AND event_id = ?1 AND starts_at = ?2 AND expires_at = ?3)",
++            params![config.event_id, config.starts_at, config.expires_at],
++            |row| row.get(0),
++        )?;
++        if !matches {
++            return Err(Error::CustomError(
++                "Mish relay storage requires an event reset".into(),
++            ));
++        }
++        tx.commit()?;
++        Ok(Arc::new(Self {
++            config,
++            db: Mutex::new(db),
++            duplicates: 0.into(),
++            rejected: 0.into(),
++            live_writes: 0.into(),
++            replay_writes: 0.into(),
++            connections: Arc::new(Semaphore::new(64)),
++        }))
++    }
++
++    pub(crate) async fn admit(self: &Arc<Self>, event: Event, peer_import: bool) -> Admission {
++        let state = self.clone();
++        let result = tokio::task::spawn_blocking(move || state.record(&event, peer_import)).await;
++        let outcome = match result {
++            Ok(Ok(outcome)) => outcome,
++            _ => Admission::Rejected("storage-unavailable", true),
++        };
++        match outcome {
++            Admission::Duplicate => {
++                self.duplicates.fetch_add(1, Relaxed);
++            }
++            Admission::Rejected(..) => {
++                self.rejected.fetch_add(1, Relaxed);
++            }
++            Admission::Accepted => {}
++        }
++        outcome
++    }
++
++    fn prune(&self, db: &Connection, now: u64) -> Result<()> {
++        let cutoff = now.saturating_sub(self.config.live_window_seconds);
++        let dropped = db.execute(
++            "UPDATE mish_journal SET pending_json = NULL
++                WHERE kind = ?1 AND expires_at <= ?2 AND pending_json IS NOT NULL",
++            params![ROOM_KIND, now],
++        )?;
++        if dropped != 0 {
++            db.execute(
++                "UPDATE mish_session SET dropped_room = dropped_room + ?1",
++                [dropped],
++            )?;
++        }
++        // Keep room IDs through the latest time their signed timestamps could
++        // still be admitted, even if the source clock was slightly ahead.
++        db.execute(
++            "UPDATE mish_journal SET pending_json = NULL WHERE expires_at <= ?1 AND pending_json IS NOT NULL",
++            [now],
++        )?;
++        db.execute(
++            "DELETE FROM mish_journal WHERE kind = ?1 AND accepted_at < ?2",
++            params![ROOM_KIND, cutoff.saturating_sub(CLOCK_SKEW_SECONDS)],
++        )?;
++        Ok(())
++    }
++
++    fn record(&self, event: &Event, peer_import: bool) -> Result<Admission> {
++        let mut db = self.db.lock().expect("Mish database lock");
++        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
++        let now = unix_time();
++        if let Err(reason) = self.config.check(event, now) {
++            return Ok(Admission::Rejected(reason, false));
++        }
++        let duplicate: bool = tx.query_row(
++            "SELECT EXISTS(SELECT 1 FROM mish_journal WHERE event_id = ?1)",
++            [&event.id],
++            |row| row.get(0),
++        )?;
++        if duplicate {
++            return Ok(Admission::Duplicate);
++        }
++        self.prune(&tx, now)?;
++        let (total, pending): (u32, u32) = tx.query_row(
++            "SELECT COUNT(*), COUNT(pending_json) FROM mish_journal",
++            [],
++            |row| Ok((row.get(0)?, row.get(1)?)),
++        )?;
++        let outbound = self.config.bridge_enabled && !peer_import;
++        let rejection = if total >= self.config.event_limit {
++            Some("store-full")
++        } else if outbound && pending >= self.config.feed_limit {
++            Some("feed-full")
++        } else {
++            None
++        };
++        if let Some(reason) = rejection {
++            tx.commit()?;
++            return Ok(Admission::Rejected(reason, true));
++        }
++        if event.kind == DM_KIND && SqliteRepo::persist_in_transaction(&tx, event)? == 0 {
++            return Ok(Admission::Duplicate);
++        }
++        let pending_json = outbound.then(|| serde_json::to_string(event)).transpose()?;
++        let expiration = if event.kind == ROOM_KIND {
++            let live_until = now
++                .min(event.created_at)
++                .saturating_add(self.config.live_window_seconds);
++            Some(live_until.min(event.expiration().unwrap_or(self.config.expires_at)))
++        } else {
++            event.expiration()
++        };
++        tx.execute(
++            "INSERT INTO mish_journal(event_id, accepted_at, kind, expires_at, pending_json) VALUES (?1, ?2, ?3, ?4, ?5)",
++            params![event.id, now, event.kind, expiration, pending_json],
++        )?;
++        tx.execute(
++            "UPDATE mish_session SET accepted_local = accepted_local + ?1, accepted_peer = accepted_peer + ?2",
++            params![!peer_import, peer_import],
++        )?;
++        tx.commit()?;
++        Ok(Admission::Accepted)
++    }
++
++    fn accepted(&self, after: u64, limit: u32) -> Result<Value> {
++        let mut db = self.db.lock().expect("Mish database lock");
++        let now = unix_time();
++        if !self.config.active(now) || !self.config.bridge_enabled {
++            return Ok(json!({"events": [], "next_cursor": after}));
++        }
++        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
++        self.prune(&tx, now)?;
++        let mut events = Vec::new();
++        let mut next_cursor = after;
++        {
++            let mut query = tx.prepare(
++                "SELECT cursor, accepted_at, pending_json FROM mish_journal
++                    WHERE cursor > ?1 AND pending_json IS NOT NULL ORDER BY cursor LIMIT ?2",
++            )?;
++            let mut rows = query.query(params![after, limit])?;
++            while let Some(row) = rows.next()? {
++                let cursor: u64 = row.get(0)?;
++                let accepted_at: u64 = row.get(1)?;
++                let raw: String = row.get(2)?;
++                let event = serde_json::from_str::<Event>(&raw)?;
++                next_cursor = cursor;
++                events.push(json!({"cursor": cursor, "accepted_at": accepted_at, "event": event}));
++            }
++        }
++        tx.commit()?;
++        Ok(json!({"events": events, "next_cursor": next_cursor}))
++    }
++
++    fn ack(&self, cursor: u64) -> Result<Value> {
++        let db = self.db.lock().expect("Mish database lock");
++        db.execute(
++            "UPDATE mish_journal SET pending_json = NULL WHERE cursor <= ?1",
++            [cursor],
++        )?;
++        Ok(json!({"status": "ok"}))
++    }
++
++    pub(crate) fn client_connection(
++        &self,
++    ) -> std::result::Result<OwnedSemaphorePermit, tokio::sync::TryAcquireError> {
++        self.connections.clone().try_acquire_owned()
++    }
++
++    pub(crate) fn record_rejection(&self) {
++        self.rejected.fetch_add(1, Relaxed);
++    }
++
++    pub(crate) fn write_to_client(&self, replay: bool) {
++        if replay {
++            self.replay_writes.fetch_add(1, Relaxed);
++        } else {
++            self.live_writes.fetch_add(1, Relaxed);
++        }
++    }
++
++    fn status(&self) -> Result<Value> {
++        let db = self.db.lock().expect("Mish database lock");
++        let (local, peer, dropped): (u64, u64, u64) = db.query_row(
++            "SELECT accepted_local, accepted_peer, dropped_room FROM mish_session WHERE singleton = 1",
++            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
++        )?;
++        let pending: u32 =
++            db.query_row("SELECT COUNT(pending_json) FROM mish_journal", [], |row| {
++                row.get(0)
++            })?;
++        Ok(json!({
++            "active": self.config.active(unix_time()),
++            "accepted_local": local, "accepted_peer": peer, "dropped_room": dropped,
++            "duplicates": self.duplicates.load(Relaxed), "rejected": self.rejected.load(Relaxed),
++            "client_live_writes": self.live_writes.load(Relaxed),
++            "client_replay_writes": self.replay_writes.load(Relaxed),
++            "feed_pending": pending, "feed_limit": self.config.feed_limit,
++        }))
++    }
++
++    pub(crate) fn start(self: &Arc<Self>, event_tx: mpsc::Sender<SubmittedEvent>) -> Result<()> {
++        let path = &self.config.socket_path;
++        match std::fs::symlink_metadata(path) {
++            Ok(info) if info.file_type().is_socket() => std::fs::remove_file(path)?,
++            Ok(_) => {
++                return Err(Error::CustomError(
++                    "Mish relay socket path is occupied".into(),
++                ))
++            }
++            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
++            Err(error) => return Err(error.into()),
++        }
++        let listener = UnixListener::bind(path)?;
++        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
++        let state = self.clone();
++        tokio::spawn(async move {
++            let connections = Arc::new(Semaphore::new(8));
++            while let Ok((stream, _)) = listener.accept().await {
++                let Ok(slot) = connections.clone().try_acquire_owned() else {
++                    continue;
++                };
++                let state = state.clone();
++                let event_tx = event_tx.clone();
++                tokio::spawn(async move {
++                    let _slot = slot;
++                    let service =
++                        service_fn(move |req| request(req, state.clone(), event_tx.clone()));
++                    let mut http = Http::new();
++                    http.http1_only(true).http1_keep_alive(false);
++                    let _ = timeout(
++                        Duration::from_secs(5),
++                        http.serve_connection(stream, service),
++                    )
++                    .await;
++                });
++            }
++        });
++        Ok(())
++    }
++}
++
++fn response(code: StatusCode, value: Value) -> Response<Body> {
++    let mut response = Response::new(Body::from(value.to_string()));
++    *response.status_mut() = code;
++    response.headers_mut().insert(
++        hyper::header::CONTENT_TYPE,
++        "application/json".parse().unwrap(),
++    );
++    response
++}
++
++async fn read_body(req: Request<Body>) -> Option<Vec<u8>> {
++    let mut body = req.into_body();
++    let mut message = Vec::new();
++    while let Some(chunk) = body.data().await {
++        let chunk = chunk.ok()?;
++        if message.len() + chunk.len() > BODY_BYTES {
++            return None;
++        }
++        message.extend_from_slice(&chunk);
++    }
++    Some(message)
++}
++
++async fn request(
++    req: Request<Body>,
++    state: Arc<State>,
++    event_tx: mpsc::Sender<SubmittedEvent>,
++) -> std::result::Result<Response<Body>, Infallible> {
++    let bad_request = || response(StatusCode::BAD_REQUEST, json!({"status":"bad-request"}));
++    let result = match (req.method(), req.uri().path()) {
++        (&Method::GET, "/status") => tokio::task::spawn_blocking(move || state.status()).await,
++        (&Method::GET, "/accepted") => {
++            let mut after = 0;
++            let mut limit = 16;
++            for (key, value) in
++                url::form_urlencoded::parse(req.uri().query().unwrap_or_default().as_bytes())
++            {
++                match key.as_ref() {
++                    "after" => match value.parse::<u64>() {
++                        Ok(cursor) if cursor <= i64::MAX as u64 => after = cursor,
++                        _ => return Ok(bad_request()),
++                    },
++                    "limit" => match value.parse::<u32>() {
++                        Ok(batch) if (1..=64).contains(&batch) => limit = batch,
++                        _ => return Ok(bad_request()),
++                    },
++                    _ => return Ok(bad_request()),
++                }
++            }
++            tokio::task::spawn_blocking(move || state.accepted(after, limit)).await
++        }
++        (&Method::POST, "/ack") => {
++            #[derive(Deserialize)]
++            struct Ack {
++                cursor: u64,
++            }
++            let cursor = read_body(req)
++                .await
++                .and_then(|body| serde_json::from_slice::<Ack>(&body).ok())
++                .map(|ack| ack.cursor)
++                .filter(|cursor| *cursor <= i64::MAX as u64);
++            let Some(cursor) = cursor else {
++                return Ok(bad_request());
++            };
++            tokio::task::spawn_blocking(move || state.ack(cursor)).await
++        }
++        (&Method::POST, "/ingest") => {
++            let rejected = |reason: &str, retryable: bool| json!({"status":"rejected", "reason":reason, "retryable":retryable});
++            if !state.config.bridge_enabled || !state.config.active(unix_time()) {
++                return Ok(response(StatusCode::OK, rejected("event-closed", false)));
++            }
++            let Some(body) = read_body(req).await else {
++                return Ok(bad_request());
++            };
++            #[derive(Deserialize)]
++            struct Ingest<'a> {
++                #[serde(borrow)]
++                event: &'a RawValue,
++            }
++            let Ok(input) = serde_json::from_slice::<Ingest>(&body) else {
++                return Ok(bad_request());
++            };
++            let value = if input.event.get().len() > EVENT_BYTES {
++                state.record_rejection();
++                rejected("event-too-large", false)
++            } else if let Ok(mut event) = serde_json::from_str::<Event>(input.event.get()) {
++                if event.validate().is_err() {
++                    state.record_rejection();
++                    rejected("invalid-signature", false)
++                } else {
++                    event.build_index();
++                    let (notice_tx, _) = mpsc::channel(1);
++                    let (receipt_tx, receipt) = oneshot::channel();
++                    let message = SubmittedEvent {
++                        event,
++                        notice_tx,
++                        source_ip: "mish-peer".into(),
++                        origin: None,
++                        user_agent: None,
++                        auth_pubkey: None,
++                        mish_receipt: Some(receipt_tx),
++                    };
++                    if event_tx.try_send(message).is_err() {
++                        state.record_rejection();
++                        rejected("admission-queue-full", true)
++                    } else {
++                        match timeout(Duration::from_secs(3), receipt).await {
++                            Ok(Ok(Admission::Accepted)) => json!({"status":"accepted"}),
++                            Ok(Ok(Admission::Duplicate)) => json!({"status":"duplicate"}),
++                            Ok(Ok(Admission::Rejected(reason, retryable))) => {
++                                rejected(reason, retryable)
++                            }
++                            _ => rejected("admission-timeout", true),
++                        }
++                    }
++                }
++            } else {
++                state.record_rejection();
++                rejected("invalid-event", false)
++            };
++            return Ok(response(StatusCode::OK, value));
++        }
++        _ => {
++            return Ok(response(
++                StatusCode::NOT_FOUND,
++                json!({"status":"not-found"}),
++            ))
++        }
++    };
++    Ok(match result {
++        Ok(Ok(value)) => response(StatusCode::OK, value),
++        _ => response(
++            StatusCode::SERVICE_UNAVAILABLE,
++            json!({"status":"storage-unavailable"}),
++        ),
++    })
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/src/mish_event/tests.rs b/src/mish_event/tests.rs
+new file mode 100644
+index 0000000..5923f51
+--- /dev/null
++++ b/src/mish_event/tests.rs
+@@ -0,0 +1,414 @@
++use super::*;
++use bitcoin_hashes::{hex::ToHex, sha256, Hash};
++use futures::{SinkExt, StreamExt};
++use secp256k1::{KeyPair, Secp256k1};
++use std::net::TcpListener;
++use std::sync::mpsc as sync_mpsc;
++use std::thread::{self, JoinHandle};
++use tokio::net::{TcpStream, UnixStream};
++use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
++
++const RELAY_URL: &str = "wss://event.example/relay";
++const NIP44_VECTOR: &str = "AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABee0G5VSK0/9YypIObAtDKfYEAjD35uVkHyB0F4DwrcNaCXlCWZKaArsGrY6M9wnuTMxWfp1RTN9Xga8no+kF5Vsb";
++
++struct Relay {
++    directory: PathBuf,
++    settings: Settings,
++    shutdown: Option<(sync_mpsc::Sender<()>, JoinHandle<()>)>,
++}
++
++impl Relay {
++    async fn new(event_seconds: u64, feed_limit: u32) -> Self {
++        let directory = std::env::temp_dir().join(format!("mish-relay-{}", uuid::Uuid::new_v4()));
++        std::fs::create_dir(&directory).unwrap();
++        let now = unix_time();
++        let mut settings = Settings::default();
++        settings.network.address = "127.0.0.1".into();
++        settings.info.relay_url = Some(RELAY_URL.into());
++        settings.database.data_directory = directory.to_str().unwrap().into();
++        settings.database.min_conn = 1;
++        settings.database.max_conn = 1;
++        settings.authorization.nip42_auth = true;
++        settings.authorization.nip42_dms = true;
++        settings.mish_event = Some(MishEventConfig {
++            event_id: "field-test".into(),
++            starts_at: now - 90,
++            expires_at: now + event_seconds,
++            socket_path: directory.join("hook.sock"),
++            live_window_seconds: 30,
++            event_limit: 32,
++            feed_limit,
++            bridge_enabled: true,
++        });
++        let mut relay = Self {
++            directory,
++            settings,
++            shutdown: None,
++        };
++        relay.start().await;
++        relay
++    }
++
++    async fn start(&mut self) {
++        let port = TcpListener::bind(("127.0.0.1", 0))
++            .unwrap()
++            .local_addr()
++            .unwrap()
++            .port();
++        self.settings.network.port = port;
++        let settings = self.settings.clone();
++        let (shutdown, listener) = sync_mpsc::channel();
++        let handle =
++            thread::spawn(move || crate::server::start_server(&settings, listener).unwrap());
++        self.shutdown = Some((shutdown, handle));
++        timeout(Duration::from_secs(5), async {
++            loop {
++                if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
++                    break;
++                }
++                tokio::time::sleep(Duration::from_millis(10)).await;
++            }
++        })
++        .await
++        .expect("relay startup");
++    }
++
++    fn stop(&mut self) {
++        if let Some((shutdown, handle)) = self.shutdown.take() {
++            let _ = shutdown.send(());
++            if let Err(err) = handle.join() {
++                if !thread::panicking() {
++                    std::panic::resume_unwind(err);
++                }
++            }
++        }
++    }
++
++    async fn client(&self) -> (Client, String) {
++        let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{}", self.settings.network.port))
++            .await
++            .unwrap();
++        let first = read(&mut ws).await;
++        assert_eq!(first[0], "AUTH");
++        (ws, first[1].as_str().unwrap().into())
++    }
++
++    async fn bridge(&self, path: &str, payload: Option<Value>) -> Value {
++        let socket = &self.settings.mish_event.as_ref().unwrap().socket_path;
++        let stream = UnixStream::connect(socket).await.unwrap();
++        let (mut request, connection) = hyper::client::conn::handshake(stream).await.unwrap();
++        tokio::spawn(connection);
++        let method = if payload.is_some() {
++            Method::POST
++        } else {
++            Method::GET
++        };
++        let body = payload
++            .map(|value| Body::from(value.to_string()))
++            .unwrap_or_else(Body::empty);
++        let request_message = Request::builder()
++            .method(method)
++            .uri(path)
++            .header("Host", "localhost")
++            .body(body)
++            .unwrap();
++        let response = request.send_request(request_message).await.unwrap();
++        assert_eq!(response.status(), StatusCode::OK);
++        let payload = hyper::body::to_bytes(response).await.unwrap();
++        serde_json::from_slice(&payload).unwrap()
++    }
++}
++
++impl Drop for Relay {
++    fn drop(&mut self) {
++        self.stop();
++        let _ = std::fs::remove_dir_all(&self.directory);
++    }
++}
++
++type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
++
++async fn read(ws: &mut Client) -> Value {
++    let message = timeout(Duration::from_secs(3), ws.next())
++        .await
++        .expect("response timeout")
++        .unwrap()
++        .unwrap();
++    serde_json::from_str(message.to_text().unwrap()).unwrap()
++}
++
++async fn send(ws: &mut Client, message: Value) {
++    ws.send(Message::Text(message.to_string())).await.unwrap();
++}
++
++fn key() -> KeyPair {
++    KeyPair::new(&Secp256k1::new(), &mut secp256k1::rand::thread_rng())
++}
++
++fn pubkey(key: &KeyPair) -> String {
++    XOnlyPublicKey::from_keypair(key).to_hex()
++}
++
++fn signed(key: &KeyPair, kind: u64, tags: &[(&str, &str)], text: &str, created_at: u64) -> Event {
++    let mut event = Event {
++        id: String::new(),
++        pubkey: pubkey(key),
++        delegated_by: None,
++        created_at,
++        kind,
++        tags: tags
++            .iter()
++            .map(|(name, value)| vec![(*name).into(), (*value).into()])
++            .collect(),
++        content: text.into(),
++        sig: String::new(),
++        tagidx: None,
++    };
++    let digest = sha256::Hash::hash(event.to_canonical().unwrap().as_bytes());
++    event.id = format!("{digest:x}");
++    event.sig = Secp256k1::new()
++        .sign_schnorr(
++            &secp256k1::Message::from_slice(digest.as_ref()).unwrap(),
++            key,
++        )
++        .to_hex();
++    event
++}
++
++async fn auth(ws: &mut Client, challenge: &str, relay_url: &str, key: &KeyPair, succeeds: bool) {
++    let event = signed(
++        key,
++        22242,
++        &[("challenge", challenge), ("relay", relay_url)],
++        "",
++        unix_time(),
++    );
++    send(ws, json!(["AUTH", event])).await;
++    let result = read(ws).await;
++    assert_eq!(result[0], "OK");
++    assert_eq!(result[1], event.id);
++    assert_eq!(result[2], succeeds);
++}
++
++async fn room_sub(ws: &mut Client) {
++    let filter = json!({"kinds": [ROOM_KIND], "#t": ["mish:field-test"], "limit": 0});
++    send(ws, json!(["REQ", "room", filter])).await;
++    assert_eq!(read(ws).await, json!(["EOSE", "room"]));
++}
++
++async fn publish(ws: &mut Client, event: &Event, accepted: bool) {
++    send(ws, json!(["EVENT", event])).await;
++    let result = read(ws).await;
++    assert_eq!(result[0], "OK");
++    assert_eq!(result[1], event.id);
++    assert_eq!(result[2], accepted);
++}
++
++#[test]
++fn live_room_write_drops_expired_broadcast_backlog() {
++    let now = unix_time();
++    let config = MishEventConfig {
++        event_id: "field-test".into(),
++        starts_at: now - 60,
++        expires_at: now + 60,
++        socket_path: PathBuf::new(),
++        live_window_seconds: 30,
++        feed_limit: 1,
++        event_limit: 1,
++        bridge_enabled: false,
++    };
++    let key = key();
++    let conn = ClientConn::new("127.0.0.1".into());
++    let room = |created_at| {
++        signed(
++            &key,
++            ROOM_KIND,
++            &[("t", "mish:field-test")],
++            "field update",
++            created_at,
++        )
++    };
++    assert!(allows_read(&room(now), &conn, &config));
++    assert!(!allows_read(
++        &room(now - config.live_window_seconds),
++        &conn,
++        &config
++    ));
++}
++
++#[tokio::test]
++async fn mish_two_relays_with_private_feed_and_recipient_replay() {
++    let mut site_a = Relay::new(120, 2).await;
++    let site_b = Relay::new(120, 2).await;
++    let (mut sender, _) = site_a.client().await;
++    let (mut public_b, _) = site_b.client().await;
++    room_sub(&mut public_b).await;
++
++    let alice = key();
++    let bob = key();
++    let wrapper = key();
++    let room = signed(
++        &alice,
++        ROOM_KIND,
++        &[("t", "mish:field-test")],
++        &"🌐".repeat(40),
++        unix_time(),
++    );
++    let dm = signed(
++        &wrapper,
++        DM_KIND,
++        &[("p", &pubkey(&bob))],
++        NIP44_VECTOR,
++        unix_time() - 86_400,
++    );
++    publish(&mut sender, &room, true).await;
++    publish(&mut sender, &dm, true).await;
++    let other = signed(
++        &alice,
++        ROOM_KIND,
++        &[("t", "mish:field-test")],
++        "backpressure",
++        unix_time(),
++    );
++    publish(&mut sender, &other, false).await;
++
++    let feed = site_a.bridge("/accepted?after=0&limit=8", None).await;
++    assert_eq!(feed["events"][0]["event"], json!(room));
++    assert_eq!(feed["events"][1]["event"], json!(dm));
++    assert_eq!(feed["events"].as_array().unwrap().len(), 2);
++
++    drop(sender);
++    site_a.stop();
++    site_a.start().await;
++    assert_eq!(site_a.bridge("/accepted", None).await, feed);
++
++    let bad_dm = Event {
++        content: "tampered".into(),
++        ..dm.clone()
++    };
++    let rejected = site_b
++        .bridge("/ingest", Some(json!({"event": bad_dm})))
++        .await;
++    assert_eq!(rejected["reason"], "invalid-signature");
++    for event in [&room, &dm] {
++        let body = Some(json!({"event": event}));
++        assert_eq!(
++            site_b.bridge("/ingest", body.clone()).await["status"],
++            "accepted"
++        );
++        assert_eq!(site_b.bridge("/ingest", body).await["status"], "duplicate");
++    }
++
++    assert_eq!(read(&mut public_b).await, json!(["EVENT", "room", room]));
++    assert_eq!(site_b.bridge("/accepted", None).await["events"], json!([]));
++    assert_eq!(
++        site_a
++            .bridge("/ack", Some(json!({"cursor": feed["next_cursor"]})))
++            .await["status"],
++        "ok"
++    );
++    assert_eq!(site_a.bridge("/accepted", None).await["events"], json!([]));
++
++    let (mut late_reader, _) = site_b.client().await;
++    room_sub(&mut late_reader).await;
++    let recipient_filter = json!({"kinds": [DM_KIND], "#p": [pubkey(&bob)]});
++    send(&mut late_reader, json!(["REQ", "inbox", recipient_filter])).await;
++    assert_eq!(read(&mut late_reader).await[0], "CLOSED");
++
++    let (mut author, challenge) = site_b.client().await;
++    auth(&mut author, &challenge, RELAY_URL, &wrapper, true).await;
++    send(&mut author, json!(["REQ", "stolen", recipient_filter])).await;
++    assert_eq!(read(&mut author).await, json!(["EOSE", "stolen"]));
++    send(&mut author, json!(["REQ", "all", {}])).await;
++    assert_eq!(read(&mut author).await, json!(["EOSE", "all"]));
++
++    let (mut recipient, challenge) = site_b.client().await;
++    auth(
++        &mut recipient,
++        &challenge,
++        "wss://event.example/wrong",
++        &bob,
++        false,
++    )
++    .await;
++    auth(&mut recipient, &challenge, RELAY_URL, &bob, true).await;
++    send(&mut recipient, json!(["REQ", "inbox", recipient_filter])).await;
++    assert_eq!(read(&mut recipient).await, json!(["EVENT", "inbox", dm]));
++    assert_eq!(read(&mut recipient).await, json!(["EOSE", "inbox"]));
++
++    let stats = site_b.bridge("/status", None).await;
++    assert_eq!(stats["accepted_peer"], 2);
++    assert_eq!(stats["duplicates"], 2);
++    assert_eq!(stats["client_live_writes"], 1);
++    assert_eq!(stats["client_replay_writes"], 1);
++}
++
++#[tokio::test]
++async fn mish_event_policy_and_expiry() {
++    let relay = Relay::new(4, 2).await;
++    let (mut sender, _) = relay.client().await;
++    let signing_key = key();
++    let wrong_room = signed(
++        &signing_key,
++        ROOM_KIND,
++        &[("t", "mish:another-event")],
++        "hello",
++        unix_time(),
++    );
++    let geohash = signed(
++        &signing_key,
++        ROOM_KIND,
++        &[("t", "mish:field-test"), ("g", "abcd")],
++        "hello",
++        unix_time(),
++    );
++    let oversize_text = signed(
++        &signing_key,
++        ROOM_KIND,
++        &[("t", "mish:field-test")],
++        &"🌐".repeat(41),
++        unix_time(),
++    );
++    let stale_room = signed(
++        &signing_key,
++        ROOM_KIND,
++        &[("t", "mish:field-test")],
++        "hello",
++        unix_time() - 31,
++    );
++    for event in [&wrong_room, &geohash, &oversize_text, &stale_room] {
++        publish(&mut sender, event, false).await;
++    }
++    let recipient = pubkey(&key());
++    let over_wire = signed(
++        &signing_key,
++        DM_KIND,
++        &[("p", &recipient)],
++        &"x".repeat(EVENT_BYTES),
++        unix_time(),
++    );
++    assert_eq!(
++        relay
++            .bridge("/ingest", Some(json!({"event":over_wire})))
++            .await["reason"],
++        "event-too-large"
++    );
++    send(&mut sender, json!(["EVENT", over_wire])).await;
++    assert_eq!(
++        read(&mut sender).await,
++        json!(["NOTICE", "event exceeded max size"])
++    );
++    let message = timeout(Duration::from_secs(6), sender.next())
++        .await
++        .unwrap()
++        .unwrap()
++        .unwrap();
++    assert!(message.is_close());
++    assert_eq!(relay.bridge("/status", None).await["active"], false);
++    assert_eq!(
++        relay
++            .bridge("/ingest", Some(json!({"event": stale_room})))
++            .await["reason"],
++        "event-closed"
++    );
++}
+diff --git a/src/repo/sqlite.rs b/src/repo/sqlite.rs
+index a69697a..e4237e7 100644
+--- a/src/repo/sqlite.rs
++++ b/src/repo/sqlite.rs
+@@ -108,6 +108,12 @@ impl SqliteRepo {
+ 
+         // start transaction
+         let tx = conn.transaction()?;
++        let count = Self::persist_in_transaction(&tx, e)?;
++        tx.commit()?;
++        Ok(count)
++    }
++
++    pub(crate) fn persist_in_transaction(tx: &rusqlite::Transaction<'_>, e: &Event) -> Result<u64> {
+         // get relevant fields from event and convert to blobs.
+         let id_blob = hex::decode(&e.id).ok();
+         let pubkey_blob: Option<Vec<u8>> = hex::decode(&e.pubkey).ok();
+@@ -143,7 +149,6 @@ impl SqliteRepo {
+         if ins_count == 0 {
+             // if the event was a duplicate, no need to insert event or
+             // pubkey references.
+-            tx.rollback().ok();
+             return Ok(ins_count);
+         }
+         // remember primary key of the event most recently inserted.
+@@ -244,7 +249,6 @@ impl SqliteRepo {
+                 ins_count = 0;
+             }
+         }
+-        tx.commit()?;
+         Ok(ins_count)
+     }
+ }
+diff --git a/src/server.rs b/src/server.rs
+index 52fb328..a55b5cf 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -9,6 +9,7 @@ use crate::error::{Error, Result};
+ use crate::event::Event;
+ use crate::event::EventCmd;
+ use crate::event::EventWrapper;
++use crate::mish_event;
+ use crate::info::RelayInfo;
+ use crate::nip05;
+ use crate::notice::Notice;
+@@ -77,13 +78,25 @@ async fn handle_web_request(
+     favicon: Option<Vec<u8>>,
+     registry: Registry,
+     metrics: NostrMetrics,
++    mish_state: Option<Arc<mish_event::State>>,
+ ) -> Result<Response<Body>, Infallible> {
++    if settings.mish_event.as_ref().is_some_and(|event| !event.active(crate::utils::unix_time())) {
++        return Ok(Response::builder().status(StatusCode::GONE).body(Body::empty()).unwrap());
++    }
+     match (
+         request.uri().path(),
+         request.headers().contains_key(header::UPGRADE),
+     ) {
+         // Request for / as websocket
+         ("/", true) => {
++            let mish_connection = if let Some(state) = &mish_state {
++                let Ok(permit) = state.client_connection() else {
++                    return Ok(Response::builder().status(StatusCode::SERVICE_UNAVAILABLE).body(Body::empty()).unwrap());
++                };
++                Some(permit)
++            } else {
++                None
++            };
+             trace!("websocket with upgrade request");
+             //assume request is a handshake, so create the handshake response
+             let response = match handshake::server::create_response_with_body(&request, || {
+@@ -139,6 +152,8 @@ async fn handle_web_request(
+                                     event_tx,
+                                     shutdown,
+                                     metrics,
++                                    mish_state,
++                                    mish_connection,
+                                 ));
+                             }
+                             // todo: trace, don't print...
+@@ -873,6 +888,12 @@ pub fn start_server(settings: &Settings, shutdown_rx: MpscReceiver<()>) -> Resul
+ 
+         // build a repository for events
+         let repo = db::build_repo(&settings, metrics.clone()).await;
++        let mish_state = settings.mish_event.clone()
++            .map(|event| mish_event::State::open(event, &settings))
++            .transpose()?;
++        if let Some(state) = &mish_state {
++            state.start(event_tx.clone())?;
++        }
+         // start the database writer task.  Give it a channel for
+         // writing events, and for publishing events that have been
+         // written (to all connected clients).
+@@ -884,6 +905,7 @@ pub fn start_server(settings: &Settings, shutdown_rx: MpscReceiver<()>) -> Resul
+             metadata_tx.clone(),
+             payment_tx.clone(),
+             shutdown_listen,
++            mish_state.clone(),
+         ));
+         info!("db writer created");
+ 
+@@ -975,6 +997,7 @@ pub fn start_server(settings: &Settings, shutdown_rx: MpscReceiver<()>) -> Resul
+             let favicon = favicon.clone();
+             let registry = registry.clone();
+             let metrics = metrics.clone();
++            let mish_state = mish_state.clone();
+             async move {
+                 // service_fn converts our function into a `Service`
+                 Ok::<_, Infallible>(service_fn(move |request: Request<Body>| {
+@@ -990,6 +1013,7 @@ pub fn start_server(settings: &Settings, shutdown_rx: MpscReceiver<()>) -> Resul
+                         favicon.clone(),
+                         registry.clone(),
+                         metrics.clone(),
++                        mish_state.clone(),
+                     )
+                 }))
+             }
+@@ -1001,7 +1025,8 @@ pub fn start_server(settings: &Settings, shutdown_rx: MpscReceiver<()>) -> Resul
+         if let Err(e) = server.await {
+             eprintln!("server error: {e}");
+         }
+-    });
++        Ok::<(), Error>(())
++    })?;
+     Ok(())
+ }
+ 
+@@ -1018,12 +1043,19 @@ pub enum NostrMessage {
+ }
+ 
+ /// Convert Message to `NostrMessage`
+-fn convert_to_msg(msg: &str, max_bytes: Option<usize>) -> Result<NostrMessage> {
++fn convert_to_msg(msg: &str, max_bytes: Option<usize>, event_profile: bool) -> Result<NostrMessage> {
++    if event_profile {
++        if let Ok((command, raw)) = serde_json::from_str::<(&str, &serde_json::value::RawValue)>(msg) {
++            if matches!(command, "EVENT" | "AUTH") && raw.get().len() > mish_event::EVENT_BYTES {
++                return Err(Error::EventMaxLengthError(raw.get().len()));
++            }
++        }
++    }
+     let parsed_res: Result<NostrMessage> =
+         serde_json::from_str(msg).map_err(std::convert::Into::into);
+     match parsed_res {
+         Ok(m) => {
+-            if let NostrMessage::SubMsg(_) = m {
++            if !event_profile && matches!(&m, NostrMessage::SubMsg(_)) {
+                 // note; this only prints the first 16k of a REQ and then truncates.
+                 trace!("REQ: {:?}", msg);
+             };
+@@ -1038,8 +1070,10 @@ fn convert_to_msg(msg: &str, max_bytes: Option<usize>) -> Result<NostrMessage> {
+             Ok(m)
+         }
+         Err(e) => {
+-            trace!("proto parse error: {:?}", e);
+-            trace!("parse error on message: {:?}", msg.trim());
++            if !event_profile {
++                trace!("proto parse error: {:?}", e);
++                trace!("parse error on message: {:?}", msg.trim());
++            }
+             Err(Error::ProtoParseError)
+         }
+     }
+@@ -1057,6 +1091,12 @@ fn make_notice_message(notice: &Notice) -> Message {
+ }
+ 
+ fn allowed_to_send(event_str: &str, conn: &conn::ClientConn, settings: &Settings) -> bool {
++    // Apply the same recipient policy to both live and historical reads.
++    if let Some(event_config) = &settings.mish_event {
++        return serde_json::from_str::<Event>(event_str).is_ok_and(|event| {
++            mish_event::allows_read(&event, conn, event_config)
++        });
++    }
+     // TODO: pass in kind so that we can avoid deserialization for most events
+     if settings.authorization.nip42_dms {
+         match serde_json::from_str::<Event>(event_str) {
+@@ -1097,7 +1137,13 @@ async fn nostr_server(
+     event_tx: mpsc::Sender<SubmittedEvent>,
+     mut shutdown: Receiver<()>,
+     metrics: NostrMetrics,
++    mish_state: Option<Arc<mish_event::State>>,
++    _mish_connection: Option<tokio::sync::OwnedSemaphorePermit>,
+ ) {
++    let event_config = settings.mish_event.as_ref();
++    let event_profile = event_config.is_some();
++    let event_closed = || event_config.is_some_and(|event| !event.active(crate::utils::unix_time()));
++    let mut event_tick = tokio::time::interval(Duration::from_secs(1));
+     // the time this websocket nostr server started
+     let orig_start = Instant::now();
+     // get a broadcast channel for clients to communicate on
+@@ -1123,7 +1169,8 @@ async fn nostr_server(
+     // we will send out the tx handle to any query we generate.
+     // this has capacity for some of the larger requests we see, which
+     // should allow the DB thread to release the handle earlier.
+-    let (query_tx, mut query_rx) = mpsc::channel::<db::QueryResult>(20_000);
++    let query_capacity = if event_profile { 64 } else { 20_000 };
++    let (query_tx, mut query_rx) = mpsc::channel::<db::QueryResult>(query_capacity);
+     // Create channel for receiving NOTICEs
+     let (notice_tx, mut notice_rx) = mpsc::channel::<Notice>(128);
+ 
+@@ -1173,7 +1220,12 @@ async fn nostr_server(
+     }
+ 
+     loop {
++        if event_closed() {
++            ws_stream.send(Message::Close(None)).await.ok();
++            break;
++        }
+         tokio::select! {
++            _ = event_tick.tick(), if event_profile => {},
+             _ = shutdown.recv() => {
+         metrics.disconnects.with_label_values(&["shutdown"]).inc();
+                 info!("Close connection down due to shutdown, client: {}, ip: {:?}, connected: {:?}", cid, conn.ip(), orig_start.elapsed());
+@@ -1196,16 +1248,22 @@ async fn nostr_server(
+             },
+             Some(query_result) = query_rx.recv() => {
+                 // database informed us of a query result we asked for
+-                let subesc = query_result.sub_id.replace('"', "");
++                if event_profile && !conn.subscriptions().contains_key(&query_result.sub_id) {
++                    continue;
++                }
++                let sub_id = serde_json::to_string(&query_result.sub_id).unwrap();
+                 if query_result.event == "EOSE" {
+-                    let send_str = format!("[\"EOSE\",\"{subesc}\"]");
++                    let send_str = format!("[\"EOSE\",{sub_id}]");
+                     ws_stream.send(Message::Text(send_str)).await.ok();
+                 } else if allowed_to_send(&query_result.event, &conn, &settings) {
+                     metrics.sent_events.with_label_values(&["db"]).inc();
+                     client_received_event_count += 1;
+-                    // send a result
+-                    let send_str = format!("[\"EVENT\",\"{}\",{}]", subesc, &query_result.event);
+-                    ws_stream.send(Message::Text(send_str)).await.ok();
++                    let send_str = format!("[\"EVENT\",{sub_id},{}]", &query_result.event);
++                    if ws_stream.send(Message::Text(send_str)).await.is_ok() {
++                        if let Some(state) = &mish_state {
++                            state.write_to_client(true);
++                        }
++                    }
+                 }
+             },
+             // TODO: consider logging the LaggedRecv error
+@@ -1224,9 +1282,13 @@ async fn nostr_server(
+                             trace!("sub match for client: {}, sub: {:?}, event: {:?}",
+                                cid, s,
+                                global_event.get_event_id_prefix());
+-                            let subesc = s.replace('"', "");
++                            let sub_id = serde_json::to_string(s).unwrap();
+                             metrics.sent_events.with_label_values(&["realtime"]).inc();
+-                            ws_stream.send(Message::Text(format!("[\"EVENT\",\"{subesc}\",{event_str}]"))).await.ok();
++                            if ws_stream.send(Message::Text(format!("[\"EVENT\",{sub_id},{event_str}]"))).await.is_ok() {
++                                if let Some(state) = &mish_state {
++                                    state.write_to_client(false);
++                                }
++                            }
+                         }
+                     } else {
+                         warn!("could not serialize event: {:?}", global_event.get_event_id_prefix());
+@@ -1234,12 +1296,16 @@ async fn nostr_server(
+                 }
+             },
+             ws_next = ws_stream.next() => {
++                if event_closed() {
++                    ws_stream.send(Message::Close(None)).await.ok();
++                    break;
++                }
+                 // update most recent message time for client
+                 last_message_time = Instant::now();
+                 // Consume text messages from the client, parse into Nostr messages.
+                 let nostr_msg = match ws_next {
+                     Some(Ok(Message::Text(m))) => {
+-                        convert_to_msg(&m,settings.limits.max_event_bytes)
++                        convert_to_msg(&m, settings.limits.max_event_bytes, event_profile)
+                     },
+                     Some(Ok(Message::Binary(_))) => {
+                         ws_stream.send(
+@@ -1274,7 +1340,11 @@ async fn nostr_server(
+                     }
+                     x => {
+                         // default condition on error is to close the client connection
+-                        info!("unknown error (cid: {}, ip: {:?}): {:?} (closing conn)", cid, conn.ip(), x);
++                        if event_profile {
++                            info!("websocket error (cid: {})", cid);
++                        } else {
++                            info!("unknown error (cid: {}, ip: {:?}): {:?} (closing conn)", cid, conn.ip(), x);
++                        }
+             metrics.disconnects.with_label_values(&["error"]).inc();
+ 
+                         break;
+@@ -1307,8 +1377,18 @@ async fn nostr_server(
+                                         source_ip: conn.ip().to_string(),
+                                         origin: client_info.origin.clone(),
+                                         user_agent: client_info.user_agent.clone(),
+-                                        auth_pubkey };
+-                                    event_tx.send(submit_event).await.ok();
++                                        auth_pubkey,
++                                        mish_receipt: None };
++                                    if event_profile {
++                                        if event_tx.try_send(submit_event).is_err() {
++                                            if let Some(state) = &mish_state {
++                                                state.record_rejection();
++                                            }
++                                            ws_stream.send(make_notice_message(&Notice::rate_limited(e.id, "admission queue full"))).await.ok();
++                                        }
++                                    } else {
++                                        event_tx.send(submit_event).await.ok();
++                                    }
+                                     client_published_event_count += 1;
+                                 } else {
+                                     info!("client: {} sent a far future-dated event", cid);
+@@ -1329,8 +1409,11 @@ async fn nostr_server(
+                                             error!("AUTH command received, but relay_url is not set in the config file (cid: {})", cid);
+                                         },
+                                         Some(relay) => {
+-                                            match conn.authenticate(&event, relay) {
++                                            match conn.authenticate_for_relay(&event, relay, event_profile) {
+                                                 Ok(_) => {
++                                                    if event_profile {
++                                                        ws_stream.send(make_notice_message(&Notice::saved(event.id.clone()))).await.ok();
++                                                    }
+                                                     let pubkey = match conn.auth_pubkey() {
+                                                         Some(k) => k.chars().take(8).collect(),
+                                                         None => "<unspecified>".to_string(),
+@@ -1352,6 +1435,9 @@ async fn nostr_server(
+                             },
+                             Err(e) => {
+                                 metrics.cmd_event.inc();
++                                if let Some(state) = &mish_state {
++                                    state.record_rejection();
++                                }
+                                 info!("client sent an invalid event (cid: {})", cid);
+                                 ws_stream.send(make_notice_message(&Notice::invalid(evid, &format!("{e}")))).await.ok();
+                             }
+@@ -1364,6 +1450,12 @@ async fn nostr_server(
+                         // * registering the subscription so future events can be matched
+                         // * making a channel to cancel to request later
+                         // * sending a request for a SQL query
++                        if event_profile && conn.auth_pubkey().is_none()
++                            && s.filters.iter().any(|filter| filter.kinds.as_ref().is_some_and(|kinds| kinds.contains(&mish_event::DM_KIND)))
++                        {
++                            ws_stream.send(Message::text(json!(["CLOSED", s.id, "auth-required: authenticate to receive gift wraps"]).to_string())).await.ok();
++                            continue;
++                        }
+                         // Do nothing if the sub already exists.
+                         if conn.has_subscription(&s) {
+                             info!("client sent duplicate subscription, ignoring (cid: {}, sub: {:?})", cid, s.id);
+@@ -1384,8 +1476,13 @@ async fn nostr_server(
+                                     if let Some(previous_query) = running_queries.insert(s.id.clone(), abandon_query_tx) {
+                                         previous_query.send(()).ok();
+                                     }
+-                                    if s.needs_historical_events() {
+-                                        // start a database query.  this spawns a blocking database query on a worker thread.
++                                    if event_profile {
++                                        if let Some(history) = mish_event::history_for(&s, conn.auth_pubkey()) {
++                                            repo.query_subscription(history, cid.clone(), query_tx.clone(), abandon_query_rx).await.ok();
++                                        } else {
++                                            ws_stream.send(Message::text(json!(["EOSE", s.id]).to_string())).await.ok();
++                                        }
++                                    } else if s.needs_historical_events() {
+                                         repo.query_subscription(s, cid.clone(), query_tx.clone(), abandon_query_rx).await.ok();
+                                     }
+                                 },
+@@ -1420,6 +1517,9 @@ async fn nostr_server(
+                         break;
+                     }
+                     Err(Error::EventMaxLengthError(s)) => {
++                        if let Some(state) = &mish_state {
++                            state.record_rejection();
++                        }
+                         info!("client sent command larger ({} bytes) than max size (cid: {})", s, cid);
+                         ws_stream.send(make_notice_message(&Notice::message("event exceeded max size".into()))).await.ok();
+                     },

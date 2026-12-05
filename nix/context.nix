@@ -13,6 +13,9 @@ let
   ];
   overlay = final: _prev: {
     mish-control = final.callPackage ../pkgs/mish-control { };
+    mish-event-relay = final.callPackage ../pkgs/mish-event-relay { };
+    mish-event-gateway = final.callPackage ../pkgs/mish-event-gateway { };
+    mish-event-web = final.callPackage ../pkgs/mish-event-web { };
     supply-drop-bbs = final.callPackage ../pkgs/supply-drop-bbs { };
     retibbs = final.callPackage ../pkgs/retibbs { };
   };

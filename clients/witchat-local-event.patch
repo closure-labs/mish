@@ -1,0 +1,636 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 0dd7813..7eb1409 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1051,6 +1051,16 @@ dependencies = [
+  "libc",
+ ]
+ 
++[[package]]
++name = "core-foundation"
++version = "0.10.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b2a6cd9ae233e7f62ba4e9353e81a88df7fc8a5987b8d445b4d90c879bd156f6"
++dependencies = [
++ "core-foundation-sys",
++ "libc",
++]
++
+ [[package]]
+ name = "core-foundation-sys"
+ version = "0.8.7"
+@@ -1064,7 +1074,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "c07782be35f9e1140080c6b96f0d44b739e2278479f64e02fdab4e32dfd8b081"
+ dependencies = [
+  "bitflags 1.3.2",
+- "core-foundation",
++ "core-foundation 0.9.4",
+  "core-graphics-types",
+  "foreign-types",
+  "libc",
+@@ -1077,7 +1087,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "45390e6114f68f718cc7a830514a96f903cccd70d02a8f6d9f643ac4ba45afaf"
+ dependencies = [
+  "bitflags 1.3.2",
+- "core-foundation",
++ "core-foundation 0.9.4",
+  "libc",
+ ]
+ 
+@@ -3775,6 +3785,12 @@ version = "0.2.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "4f933a4265d5cdad61d19bbdfc972ea5726d56cd8d3d57b8f2d3c365dd42bee9"
+ 
++[[package]]
++name = "openssl-probe"
++version = "0.2.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
++
+ [[package]]
+ name = "orbclient"
+ version = "0.3.55"
+@@ -4523,6 +4539,18 @@ dependencies = [
+  "zeroize",
+ ]
+ 
++[[package]]
++name = "rustls-native-certs"
++version = "0.8.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4a073f5dc7469f984c52ad2752b63b0807745133b6de880b7b64c1ac4c48aec4"
++dependencies = [
++ "openssl-probe",
++ "rustls-pki-types",
++ "schannel",
++ "security-framework",
++]
++
+ [[package]]
+ name = "rustls-pki-types"
+ version = "1.15.1"
+@@ -4575,6 +4603,15 @@ dependencies = [
+  "winapi-util",
+ ]
+ 
++[[package]]
++name = "schannel"
++version = "0.1.30"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9cb23c424d8ee841bb4d813677ca237e2a610067d594fec130f87d6093495ab5"
++dependencies = [
++ "windows-sys 0.61.2",
++]
++
+ [[package]]
+ name = "scoped-tls"
+ version = "1.0.1"
+@@ -4620,6 +4657,29 @@ dependencies = [
+  "cc",
+ ]
+ 
++[[package]]
++name = "security-framework"
++version = "3.7.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b7f4bc775c73d9a02cde8bf7b2ec4c9d12743edf609006c7facc23998404cd1d"
++dependencies = [
++ "bitflags 2.13.2",
++ "core-foundation 0.10.1",
++ "core-foundation-sys",
++ "libc",
++ "security-framework-sys",
++]
++
++[[package]]
++name = "security-framework-sys"
++version = "2.17.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6ce2691df843ecc5d231c0b14ece2acc3efb62c0a398c7e1d875f3983ce020e3"
++dependencies = [
++ "core-foundation-sys",
++ "libc",
++]
++
+ [[package]]
+ name = "self_cell"
+ version = "1.3.0"
+@@ -6535,7 +6595,7 @@ dependencies = [
+  "calloop 0.13.0",
+  "cfg_aliases 0.2.2",
+  "concurrent-queue",
+- "core-foundation",
++ "core-foundation 0.9.4",
+  "core-graphics",
+  "cursor-icon",
+  "dpi",
+@@ -6695,13 +6755,16 @@ dependencies = [
+ name = "witchat-nostr"
+ version = "0.1.0"
+ dependencies = [
++ "anyhow",
+  "base64",
+  "chacha20poly1305",
++ "futures-util",
+  "hmac",
+  "nostr",
+  "nostr-sdk",
+  "rand 0.8.8",
+  "rustls",
++ "rustls-native-certs",
+  "secp256k1",
+  "serde",
+  "serde_json",
+@@ -6710,6 +6773,7 @@ dependencies = [
+  "tokio",
+  "tokio-rustls",
+  "tokio-socks",
++ "tokio-tungstenite",
+  "tracing",
+  "webpki-roots 1.0.9",
+  "witchat-protocol",
+diff --git a/crates/witchat-app/src/instance.rs b/crates/witchat-app/src/instance.rs
+index b1b2df4..da77966 100644
+--- a/crates/witchat-app/src/instance.rs
++++ b/crates/witchat-app/src/instance.rs
+@@ -75,6 +75,7 @@ pub fn describe(owner: &str) -> &'static str {
+         "gui" => "the witchat window (it may be hidden in the notification area)",
+         "relay" => "a headless relay (witchat --relay)",
+         "scan" => "witchat --scan in a terminal",
++        "local-event" => "a Witchat Local Event session",
+         _ => "another copy of witchat",
+     }
+ }
+diff --git a/crates/witchat-app/src/local_event.rs b/crates/witchat-app/src/local_event.rs
+new file mode 100644
+index 0000000..63af1a3
+--- /dev/null
++++ b/crates/witchat-app/src/local_event.rs
+@@ -0,0 +1,47 @@
++use std::io::{self, BufRead, Write};
++use std::path::Path;
++
++use anyhow::{bail, ensure, Context, Result};
++use witchat_nostr::local_event::{self, Profile};
++
++pub fn run(source: &Path) -> Result<()> {
++    let input = if source
++        .extension()
++        .and_then(|extension| extension.to_str())
++        .is_some_and(|extension| ["png", "jpeg", "jpg"].iter().any(|format| extension.eq_ignore_ascii_case(format)))
++    {
++        crate::qr_image::decode_qr_file(source).map_err(anyhow::Error::msg)?
++    } else {
++        std::fs::read_to_string(source).context("read enrollment JSON")?
++    };
++    let profile = Profile::parse(&input, local_event::now())?;
++    let expiry = chrono::DateTime::from_timestamp(profile.expires().try_into()?, 0).context("invalid event expiry")?;
++    println!("Event {}\nRelay {}\nExpiry {}", profile.event_id(), profile.relay(), expiry.to_rfc3339());
++    print!("Type join to connect: ");
++    io::stdout().flush()?;
++    let mut answer = String::new();
++    io::stdin().read_line(&mut answer)?;
++    ensure!(answer.trim() == "join", "event enrollment canceled");
++
++    crate::app_dirs::use_profile("local-event");
++    let _instance = match crate::instance::claim("local-event").context("claim the Witchat profile lock")? {
++        crate::instance::Claim::Ours(lock) => lock,
++        crate::instance::Claim::Taken { owner } => {
++            bail!("Close {} before joining Local Event", crate::instance::describe(&owner))
++        }
++    };
++    let identity = crate::identity_store::load_or_create(None)?;
++    let keys = profile.keys(&identity.noise_secret_bytes());
++    println!("Your event key: {}", witchat_nostr::npub_of(&keys));
++    println!("Type a room message, /dm <recipient key> <message>, or /quit.");
++
++    let (tx, rx) = tokio::sync::mpsc::channel(4);
++    std::thread::spawn(move || {
++        for line in io::stdin().lock().lines().map_while(std::result::Result::ok) {
++            if tx.blocking_send(line).is_err() {
++                break;
++            }
++        }
++    });
++    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(local_event::run(&profile, &keys, rx))
++}
+diff --git a/crates/witchat-app/src/main.rs b/crates/witchat-app/src/main.rs
+index 8c65520..2ac83d0 100644
+--- a/crates/witchat-app/src/main.rs
++++ b/crates/witchat-app/src/main.rs
+@@ -21,6 +21,7 @@ mod key_protect;
+ mod ledger;
+ mod link_bindings;
+ mod locate;
++mod local_event;
+ mod logging;
+ mod media;
+ mod mesh_worker;
+@@ -58,6 +59,10 @@ use clap::Parser;
+ #[derive(Parser, Debug)]
+ #[command(name = "witchat", about = "Independent BitChat-compatible desktop client")]
+ struct Args {
++    /// Open a Local Event in this terminal from an operator QR image or JSON file.
++    #[arg(long, value_name = "QR_IMAGE|JSON_FILE", conflicts_with_all = ["scan", "geohash", "qr_lab", "geo_lab", "background", "diag", "ble_links", "relay"])]
++    local_event: Option<std::path::PathBuf>,
++
+     /// Terminal BLE interop spike instead of the GUI.
+     #[arg(long)]
+     scan: bool,
+@@ -121,6 +126,9 @@ struct Args {
+ 
+ fn main() -> Result<()> {
+     let args = Args::parse();
++    if let Some(source) = args.local_event {
++        return local_event::run(&source);
++    }
+     if args.relay {
+         app_dirs::use_profile(relay_mode::PROFILE);
+     }
+diff --git a/crates/witchat-nostr/Cargo.toml b/crates/witchat-nostr/Cargo.toml
+index 0bd06f3..6f63001 100644
+--- a/crates/witchat-nostr/Cargo.toml
++++ b/crates/witchat-nostr/Cargo.toml
+@@ -8,8 +8,12 @@ publish = false
+ 
+ [dependencies]
+ witchat-protocol.workspace = true
++anyhow.workspace = true
++futures-util = { version = "0.3", features = ["sink"] }
++rustls-native-certs = "0.8"
++tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+ nostr-sdk.workspace = true
+-nostr.workspace = true
++nostr = { workspace = true, features = ["nip59"] }
+ secp256k1.workspace = true
+ base64.workspace = true
+ chacha20poly1305.workspace = true
+diff --git a/crates/witchat-nostr/src/lib.rs b/crates/witchat-nostr/src/lib.rs
+index f90a590..ecf37dd 100644
+--- a/crates/witchat-nostr/src/lib.rs
++++ b/crates/witchat-nostr/src/lib.rs
+@@ -9,6 +9,7 @@ pub mod geo_probe;
+ pub mod geo_sample;
+ mod https_get;
+ mod kdf;
++pub mod local_event;
+ pub mod mailbox;
+ mod quick_join_table;
+ pub mod relay_directory;
+diff --git a/crates/witchat-nostr/src/local_event.rs b/crates/witchat-nostr/src/local_event.rs
+new file mode 100644
+index 0000000..fbd05a8
+--- /dev/null
++++ b/crates/witchat-nostr/src/local_event.rs
+@@ -0,0 +1,351 @@
++//! The isolated Local Event wire profile. This path has exactly one TLS endpoint.
++
++use std::collections::{HashSet, VecDeque};
++use std::sync::Arc;
++use std::time::{Duration, SystemTime, UNIX_EPOCH};
++
++use anyhow::{ensure, Context, Result};
++use futures_util::{SinkExt, StreamExt};
++use nostr::prelude::*;
++use serde::Deserialize;
++use serde_json::{json, Value};
++use tokio::net::TcpStream;
++use tokio::sync::mpsc;
++use tokio::time::{interval, sleep, timeout};
++use tokio_tungstenite::{
++    connect_async_tls_with_config,
++    tungstenite::{protocol::WebSocketConfig, Message},
++    Connector, MaybeTlsStream, WebSocketStream,
++};
++
++const ROOM: u16 = 20000;
++const MAX_TEXT: usize = 160;
++const MAX_EVENT: usize = 4096;
++const MAX_FRAME: usize = 8192;
++const MAX_PENDING: usize = 16;
++const SEEN_EVENTS: usize = 4096;
++type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct Profile {
++    #[serde(rename = "type")]
++    profile_type: String,
++    version: u8,
++    event_id: String,
++    relay: String,
++    expires_at: u64,
++}
++
++impl Profile {
++    pub fn parse(input: &str, time: u64) -> Result<Self> {
++        ensure!(input.len() <= MAX_EVENT, "enrollment is too large");
++        let profile: Self = serde_json::from_str(input).context("read Local Event enrollment")?;
++        ensure!(profile.profile_type == "mish.local-event" && profile.version == 1, "unknown event profile");
++        let slug = profile.event_id.as_bytes();
++        let alphanumeric = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
++        ensure!(
++            slug.len() <= 63
++                && slug.first().is_some_and(alphanumeric)
++                && slug.iter().all(|byte| alphanumeric(byte) || *byte == b'-'),
++            "invalid event ID"
++        );
++        ensure!(profile.expires_at > time, "event has expired");
++        let url = Url::parse(&profile.relay).context("invalid relay URL")?;
++        ensure!(
++            profile.relay.starts_with("wss://")
++                && !profile.relay.contains('\\')
++                && !profile.relay.chars().any(|c| c.is_whitespace() || c.is_control())
++                && !profile.relay.split('/').nth(2).is_some_and(|authority| authority.contains('@'))
++                && url.host().is_some()
++                && url.port() != Some(0)
++                && url.path() == "/relay"
++                && url.query().is_none()
++                && url.fragment().is_none(),
++            "event relay must be a trusted WSS /relay URL"
++        );
++        Ok(profile)
++    }
++
++    pub fn event_id(&self) -> &str {
++        &self.event_id
++    }
++    pub fn relay(&self) -> &str {
++        &self.relay
++    }
++    pub fn expires(&self) -> u64 {
++        self.expires_at
++    }
++
++    pub fn keys(&self, seed: &[u8; 32]) -> Keys {
++        let domain = format!("local-event/v1/{}/{}", self.event_id, self.expires_at);
++        for counter in 0..=u8::MAX {
++            let candidate = crate::kdf::hmac_sha256(seed, &[domain.as_bytes(), &[counter]]);
++            if let Ok(secret) = SecretKey::from_slice(&candidate) {
++                return Keys::new(secret);
++            }
++        }
++        unreachable!("256 invalid Nostr key candidates")
++    }
++
++    fn room(&self) -> String {
++        format!("mish:{}", self.event_id)
++    }
++}
++
++pub fn now() -> u64 {
++    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
++}
++
++fn text_valid(text: &str) -> bool {
++    !text.trim().is_empty() && text.len() <= MAX_TEXT
++}
++
++fn terminal_text(text: &str) -> String {
++    text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
++}
++
++fn room_event(profile: &Profile, keys: &Keys, text: &str) -> Result<Event> {
++    Ok(EventBuilder::new(Kind::Custom(ROOM), text).tag(Tag::parse(["t", &profile.room()])?).finalize(keys)?)
++}
++
++fn dm_events(keys: &Keys, recipient: PublicKey, text: &str) -> Result<Vec<Event>> {
++    let rumor = EventBuilder::new(Kind::PrivateDirectMessage, text)
++        .tag(Tag::public_key(recipient))
++        .finalize_unsigned(keys.public_key());
++    let mut events = vec![GiftWrapBuilder::new(recipient, rumor.clone()).finalize(keys)?];
++    if recipient != keys.public_key() {
++        events.push(GiftWrapBuilder::new(keys.public_key(), rumor).finalize(keys)?);
++    }
++    Ok(events)
++}
++
++fn incoming(profile: &Profile, keys: &Keys, channel: &str, event: &Event) -> Option<(EventId, PublicKey, String)> {
++    if channel == "room" && event.kind == Kind::Custom(ROOM) && text_valid(&event.content) {
++        event.verify().ok()?;
++        let mut topics = event.tags.iter().map(Tag::as_slice).filter(|tag| tag.first().is_some_and(|name| name == "t"));
++        if topics.next()?.get(1)? != &profile.room()
++            || topics.next().is_some()
++            || event.tags.iter().any(|tag| tag.as_slice().first().is_some_and(|name| name == "g"))
++        {
++            return None;
++        }
++        return Some((event.id, event.pubkey, event.content.clone()));
++    }
++    if channel == "dm" && event.kind == Kind::GiftWrap {
++        let key = keys.public_key().to_hex();
++        let mut recipients =
++            event.tags.iter().map(Tag::as_slice).filter(|tag| tag.first().is_some_and(|name| name == "p"));
++        if recipients.next()?.get(1)? != &key || recipients.next().is_some() {
++            return None;
++        }
++        event.verify().ok()?;
++        let seal = Event::from_json(keys.nip44_decrypt(&event.pubkey, &event.content).ok()?).ok()?;
++        seal.verify().ok()?;
++        if seal.kind != Kind::Seal || !seal.tags.is_empty() {
++            return None;
++        }
++        let rumor = UnsignedEvent::from_json(keys.nip44_decrypt(&seal.pubkey, &seal.content).ok()?).ok()?;
++        if rumor.pubkey == seal.pubkey && rumor.kind == Kind::PrivateDirectMessage && text_valid(&rumor.content) {
++            rumor.verify_id().ok()?;
++            return Some((rumor.id?, rumor.pubkey, rumor.content));
++        }
++    }
++    None
++}
++
++async fn send(ws: &mut Socket, message: Value) -> Result<()> {
++    timeout(Duration::from_secs(3), ws.send(Message::text(message.to_string()))).await??;
++    Ok(())
++}
++
++fn publish_events(profile: &Profile, keys: &Keys, line: &str, auth: bool) -> Result<Vec<Event>> {
++    let line = line.trim();
++    if let Some(dm) = line.strip_prefix("/dm ") {
++        let (recipient, text) = dm.split_once(' ').context("use /dm <recipient key> <message>")?;
++        let recipient = PublicKey::parse(recipient).context("invalid recipient public key")?;
++        ensure!(text_valid(text), "message must contain 1 to 160 UTF-8 bytes");
++        ensure!(auth, "the relay is still authenticating your private inbox");
++        return dm_events(keys, recipient, text);
++    }
++    ensure!(text_valid(line), "message must contain 1 to 160 UTF-8 bytes");
++    Ok(vec![room_event(profile, keys, line)?])
++}
++
++async fn session(
++    profile: &Profile,
++    keys: &Keys,
++    ws: &mut Socket,
++    lines: &mut mpsc::Receiver<String>,
++    seen: &mut VecDeque<EventId>,
++) -> Result<bool> {
++    let pubkey = keys.public_key().to_hex();
++    send(ws, json!(["REQ", "room", {"kinds":[ROOM], "#t":[profile.room()], "limit":0}])).await?;
++    let mut auth_id = None;
++    let mut authenticated = false;
++    let mut pending = HashSet::new();
++    let mut expiry = interval(Duration::from_secs(1));
++    while now() < profile.expires() {
++        tokio::select! {
++            _ = expiry.tick() => {},
++            line = lines.recv() => {
++                let Some(line) = line else { return Ok(true) };
++                if line.trim() == "/quit" { return Ok(true) }
++                if pending.len() >= MAX_PENDING {
++                    eprintln!("Waiting for earlier messages to be acknowledged.");
++                    continue;
++                }
++                match publish_events(profile, keys, &line, authenticated) {
++                    Ok(events) if events.iter().all(|event| event.as_json().len() <= MAX_EVENT) => {
++                        pending.insert(events[0].id);
++                        for event in events { send(ws, json!(["EVENT", event])).await?; }
++                    }
++                    Ok(_) => eprintln!("Signed event exceeds 4 KiB."),
++                    Err(error) => eprintln!("{error}"),
++                }
++            }
++            message = ws.next() => {
++                let Some(message) = message else { return Ok(false) };
++                let Message::Text(frame) = message? else { continue };
++                let Ok(value) = serde_json::from_str::<Value>(&frame) else { continue };
++                let Some(data) = value.as_array() else { continue };
++                match data.first().and_then(Value::as_str) {
++                    Some("AUTH") => {
++                        let Some(challenge) = data.get(1).and_then(Value::as_str).filter(|challenge| challenge.len() <= 256) else { continue };
++                        let auth = EventBuilder::new(Kind::Authentication, "")
++                            .tag(Tag::parse(["challenge", challenge])?)
++                            .tag(Tag::parse(["relay", profile.relay()])?)
++                            .finalize(keys)?;
++                        auth_id = Some(auth.id);
++                        authenticated = false;
++                        send(ws, json!(["AUTH", auth])).await?;
++                    }
++                    Some("OK") => {
++                        let Some(id) = data.get(1).and_then(Value::as_str).and_then(|id| EventId::from_hex(id).ok()) else { continue };
++                        let accepted = data.get(2).and_then(Value::as_bool) == Some(true);
++                        if auth_id == Some(id) {
++                            auth_id = None;
++                            authenticated = accepted;
++                            if authenticated {
++                                send(ws, json!(["REQ", "dm", {"kinds":[1059], "#p":[pubkey]}])).await?;
++                                println!("Private inbox authenticated.");
++                            } else { eprintln!("Private inbox authentication was rejected."); }
++                        } else if pending.remove(&id) {
++                            println!("{}", if accepted { "Accepted by this relay." } else { "Relay rejected the message." });
++                        }
++                    }
++                    Some("EVENT") => {
++                        let Some((channel, event)) = data.get(1).and_then(Value::as_str).zip(data.get(2)) else { continue };
++                        if channel == "dm" && !authenticated { continue }
++                        let Ok(event) = serde_json::from_value::<Event>(event.clone()) else { continue };
++                        if let Some((id, author, text)) = incoming(profile, keys, channel, &event) {
++                            if seen.contains(&id) { continue }
++                            if seen.len() >= SEEN_EVENTS { seen.pop_front(); }
++                            seen.push_back(id);
++                            println!("[{channel}] {} {}", author.to_hex(), terminal_text(&text));
++                        }
++                    }
++                    _ => {}
++                }
++            }
++        }
++    }
++    Ok(true)
++}
++
++pub async fn run(profile: &Profile, keys: &Keys, mut lines: mpsc::Receiver<String>) -> Result<()> {
++    let mut trust = rustls::RootCertStore::empty();
++    trust.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
++    ensure!(!trust.is_empty(), "could not load the platform TLS certificate roots");
++    let tls = rustls::ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
++        .with_safe_default_protocol_versions()?
++        .with_root_certificates(trust)
++        .with_no_client_auth();
++    let connector = Arc::new(tls);
++    let config = WebSocketConfig::default().max_message_size(Some(MAX_FRAME)).max_frame_size(Some(MAX_FRAME));
++    let mut seen = VecDeque::new();
++    while now() < profile.expires() {
++        let remaining = Duration::from_secs(profile.expires() - now().min(profile.expires()));
++        let connection = connect_async_tls_with_config(
++            profile.relay(),
++            Some(config),
++            false,
++            Some(Connector::Rustls(connector.clone())),
++        );
++        match timeout(remaining.min(Duration::from_secs(5)), connection).await {
++            Ok(Ok((mut ws, _))) => {
++                println!("Connected to the event relay.");
++                if let Ok(true) = session(profile, keys, &mut ws, &mut lines, &mut seen).await {
++                    let _ = timeout(Duration::from_secs(1), ws.close(None)).await;
++                    break;
++                }
++                eprintln!("Event relay disconnected. Unacknowledged messages may need to be sent again.");
++            }
++            Ok(Err(error)) => eprintln!("Event relay connection failed: {error}"),
++            Err(_) => eprintln!("Event relay connection timed out."),
++        }
++        tokio::select! {
++            _ = sleep(Duration::from_secs(2)) => {},
++            line = lines.recv() => {
++                if line.as_deref().is_none_or(|line| line.trim() == "/quit") { return Ok(()) }
++                eprintln!("Message was not sent while reconnecting.");
++            }
++        }
++    }
++    if now() >= profile.expires() {
++        println!("Event ended.");
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn fixture() -> Value {
++        serde_json::from_str(include_str!("../tests/fixtures/local-event-v1.json")).unwrap()
++    }
++
++    #[test]
++    fn parses_confirmable_lan_profile_and_checks_expiry() {
++        let data = fixture();
++        let time = data["now"].as_u64().unwrap();
++        let valid = data["enrollment"].to_string();
++        let profile = Profile::parse(&valid, time).unwrap();
++        assert!(Profile::parse(&valid, profile.expires()).is_err());
++        assert!(Profile::parse(&valid.replace("wss://", "ws://"), time).is_err());
++        let mut local = data["enrollment"].clone();
++        local["relay"] = json!("wss://192.168.5.10:8443/relay");
++        assert!(Profile::parse(&local.to_string(), time).is_ok());
++        local["relay"] = json!("wss://@192.168.5.10/relay");
++        assert!(Profile::parse(&local.to_string(), time).is_err());
++    }
++
++    #[test]
++    fn signed_cross_client_fixtures_and_utf8_limits() {
++        let data = fixture();
++        let profile = Profile::parse(&data["enrollment"].to_string(), data["now"].as_u64().unwrap()).unwrap();
++        let keys = Keys::new(SecretKey::parse(data["dm_test_recipient_secret_key"].as_str().unwrap()).unwrap());
++        let room: Event = serde_json::from_value(data["room_frame"][1].clone()).unwrap();
++        let dm: Event = serde_json::from_value(data["dm_frame"][1].clone()).unwrap();
++        assert!(incoming(&profile, &keys, "room", &room).is_some());
++        assert!(incoming(&profile, &Keys::generate(), "dm", &dm).is_none());
++        let (id, author, body) = incoming(&profile, &keys, "dm", &dm).unwrap();
++        assert_eq!(id.to_hex(), data["dm_expected_rumor_id"].as_str().unwrap());
++        assert_eq!(author.to_hex(), data["dm_expected_sender_pubkey"].as_str().unwrap());
++        assert_eq!(body, data["dm_expected_content"].as_str().unwrap());
++
++        let recipient = Keys::generate();
++        assert!(!text_valid(&"🧭".repeat(41)));
++        for text in ["🧭".repeat(40), "\\\"".repeat(80)] {
++            assert!(text_valid(&text));
++            let room = room_event(&profile, &keys, &text).unwrap();
++            assert!(room.as_json().len() <= MAX_EVENT);
++            assert!(incoming(&profile, &recipient, "room", &room).is_some());
++            let wraps = dm_events(&keys, recipient.public_key(), &text).unwrap();
++            assert!(wraps.iter().all(|event| event.as_json().len() <= MAX_EVENT));
++            assert_eq!(incoming(&profile, &recipient, "dm", &wraps[0]).unwrap().2, text);
++            assert_eq!(incoming(&profile, &keys, "dm", &wraps[1]).unwrap().2, text);
++        }
++    }
++}

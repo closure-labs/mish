@@ -1,0 +1,74 @@
+{
+  "now": 1796500805,
+  "starts_at": 1796500800,
+  "enrollment": {
+    "type": "mish.local-event",
+    "version": 1,
+    "event_id": "demo",
+    "relay": "wss://event.example/relay",
+    "expires_at": 1796529600
+  },
+  "room_frame": [
+    "EVENT",
+    {
+      "id": "3eb9d44dff8a8c5c7963a778a0825ae75e9673329a14b992ded9b6d4015465de",
+      "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "created_at": 1796500805,
+      "kind": 20000,
+      "tags": [
+        [
+          "t",
+          "mish:demo"
+        ]
+      ],
+      "content": "Café\nMeet at the entrance. 🧭",
+      "sig": "b7112a64cd56dc69fcff7c3924d96a8c6e89c81a2323c193960bb0491b9677291f564bde959565022702c46b8103bb0c7a0ff5f7abec45457611be0be217c34f"
+    }
+  ],
+  "challenge_frame": [
+    "AUTH",
+    "mish-fixture-challenge"
+  ],
+  "auth_frame": [
+    "AUTH",
+    {
+      "id": "4ba57a760d0e67c9ff24e116937433724830078febae993835228d4ec7150644",
+      "pubkey": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+      "created_at": 1796500805,
+      "kind": 22242,
+      "tags": [
+        [
+          "relay",
+          "wss://event.example/relay"
+        ],
+        [
+          "challenge",
+          "mish-fixture-challenge"
+        ]
+      ],
+      "content": "",
+      "sig": "84d699bb1b9b18dfd8aa0ddcaa8b404759ef76caca160bf6e8c1286c30e9d58d4a209925ffc0ff3d7e7cee595fcf57c50685f1960f3c64e91a15225f869067f2"
+    }
+  ],
+  "dm_frame": [
+    "EVENT",
+    {
+      "id": "c57ef1374a987d049ccfe91a8867fa839619891be0a9536da644b53e6bd5102b",
+      "pubkey": "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
+      "created_at": 1796428805,
+      "kind": 1059,
+      "tags": [
+        [
+          "p",
+          "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+        ]
+      ],
+      "content": "AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMTqvqI5QY/fSzqZcsPRTEaR/Jxlv0lUbqh/91geSkI9AHLtuSd3HB7e2UEeC0vZ4FdTqFem6L+V1Fn8D+xDSDm3MLIY3Uix9vqCRciSZv2YirKR1lsWVj1rAFy4t1d5ObRfiAVeIYduJ41TTy0fUZ4XJf6A5yiFA3B2zTzSuZZNshxp0vILapOlejg5GXNVliNa/Z/VRCIj5Az5KBgfoxoDtaKVQHsb5efT4/fhXdsORzxazBSy97bf2kCJ1wSQ8DWLGPRmkz1anlVWBuo/b2IGPD2QTz6MD4CZb9zq+BVg+FqNYlHjAz1lCMqHxcUc/+FzLMWZN7IrH9dTaiPXT9OO5bu0rPVW/j+3BDsN5MHnmOzknc1NFwwgXjqNy38E5Xb63ofXRZHc9SWMljiDX9SHWI5+r5unpy0GjQHvP/XEVIrxqquapOMUHStR5CU2SMrKCHw8xcag42pHHJRMRqyJnPTit1kkIU2gejEosjiEWNeO1MkB8E6dhqNJ2QZEUdMvFq4J9OK+ABWal2IkWuylbSCARij1tcGL1xrCK0mkm85m6y0GNydnkYKCTe1wrl+wsBb9UMg9PqJ+n2Tj7vYDsg6Jzl+5ddNvrjFRmZpPZXzJwL4VMO88PCByqZLtOGMHJfCgr9AttYXn7udJ5SiEVTPLguAksVFovcLf97Mx9Ibvu9a4Fvwho66afQfo5RxphS9OKJyvpCN2nnFDDKuAdGBAWRjDuAACG3XpHVolCGid6evIzThgbyK35O/+GK08BnExooqBcBLPmFZbEh8naI94OuRWIC8sl2HNX3ba+eld0/Tmc0FNpJ4L/8KaJJke6T8Hei5eOTbjEXThq6ult6CF7feMaXDdH+gHFKdaNUbi9By7Vn9djxHjb5iZhWxj/B+fork2v3d2CKBX7bCw/dTJWzw5wCPOPjVJ59ffePXskUPKR/bJBTHF+eB1REZkj77YX9S54TjvI0Bu3ghc1pgclI0creInkpp6wT+QZulSSUOtbGTliheKFUXvAXEkH0xJL7/ZT4Aur+k2bclar3LUkxQmxkt4jv420IV4KkvQ0siwGD7ZjvueH/+DvAcsQv6NQoXD9Rzp2hlNsHLWbsSpEk0zfZqBxMg68FtG/eGQa8FYjQJYe2j2ig1ZO/9yOWfryMB0si+/wEWfY3rj+UC2/WCqvXGNIhG49O5X+Fl/Yks18CN0VxGmzoVu4muUx0MkcoHIr86Oj4fCYZcCZq93fDwEGSPXMLYtYPNebqWSR5RrlsvBBNj3gZx9Tx/lP3vNjtXuniVMt8dVTAx21e6T3khkAyVz0zJyQZop/k8HY21C+j+o3mI+i1PoxQyWlArsxGMLxd7i4ELhW937smKBJe2EJm7mShGQZIhV+cFlDwvedcpU8WXf/a1+/1hiYk/CgQ8Ael+l+mfNkHg+ndxPYHy7cxRhB2YcQ95IJugVJOrBMSka7LYntegUfqTxNezgriYwJLzvP0yKieObawDvwwTeBcXY1GAMEaNmPmgpT7z/Dd0hkUR57iR8kdUGXGCa0rIovqH/VFLnlGWFXkiNIWFx94Eup6j/TjVrdKN6VeXgNDockl8QjQZPCyMqMMoP6zMHGDkkILx2g6IycEFLalLf0DmOjREy/m3S1EB9jy7JlY4Uw7GLZaYfIyavkmxd6cWKGWP/oVzqdToKglUFWEG5uMs4uL7LdYv8EuJlXmlJHwocY5X4LUEk2SvImrDEj1ehFkoSrkRaeMojMa",
+      "sig": "a055c3d042ce9e333aa9600274eb55cf10ae0e8245498162bb2a748936661c7a2c856d785a9ea72e23f15832e60b7bae99657ecbf12f5110f759971e89eecaaa"
+    }
+  ],
+  "dm_test_recipient_secret_key": "0000000000000000000000000000000000000000000000000000000000000002",
+  "dm_expected_rumor_id": "41263413ecdcb07f42cf3e1fd48c7a904d42ea9304ecb47a065838096f23d673",
+  "dm_expected_sender_pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+  "dm_expected_content": "🧭🧭🧭🧭🧭🧭🧭🧭🧭🧭🧭🧭🧭🧭🧭🧭🧭🧭🧭🧭🧭🧭🧭🧭🧭🧭🧭🧭🧭🧭🧭🧭🧭🧭🧭🧭🧭🧭🧭🧭"
+}

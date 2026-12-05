@@ -1,0 +1,794 @@
+diff --git a/app/src/main/java/com/bitchat/android/nostr/LocalEventNip17.kt b/app/src/main/java/com/bitchat/android/nostr/LocalEventNip17.kt
+new file mode 100644
+index 0000000..75221f8
+--- /dev/null
++++ b/app/src/main/java/com/bitchat/android/nostr/LocalEventNip17.kt
+@@ -0,0 +1,153 @@
++package com.bitchat.android.nostr
++
++import com.google.gson.GsonBuilder
++import org.bouncycastle.crypto.digests.SHA256Digest
++import org.bouncycastle.crypto.engines.ChaCha7539Engine
++import org.bouncycastle.crypto.generators.HKDFBytesGenerator
++import org.bouncycastle.crypto.macs.HMac
++import org.bouncycastle.crypto.params.HKDFParameters
++import org.bouncycastle.crypto.params.KeyParameter
++import org.bouncycastle.crypto.params.ParametersWithIV
++import java.nio.ByteBuffer
++import java.security.MessageDigest
++import java.security.SecureRandom
++import java.util.Base64
++
++/** Standard NIP-44 v2 for event DMs. Normal BitChat retains its existing wire codec. */
++internal object LocalEventNip17 {
++    private val gson = GsonBuilder().disableHtmlEscaping().create()
++    private val random = SecureRandom()
++    // Gson escapes U+2028 and U+2029 even with HTML escaping disabled.
++    // Canonical NIP-01 JSON emits those literal code points.
++    private val escapedSeparator = Regex("""(?<!\\)((?:\\\\)*)\\u(2028|2029)""")
++
++    private fun eventDigest(event: NostrEvent): ByteArray {
++        val fields = listOf(0, event.pubkey, event.createdAt, event.kind, event.tags, event.content)
++        val json = escapedSeparator.replace(gson.toJson(fields)) { match ->
++            match.groupValues[1] + if (match.groupValues[2] == "2028") '\u2028' else '\u2029'
++        }
++        return MessageDigest.getInstance("SHA-256").digest(json.encodeToByteArray())
++    }
++
++    private fun hex(digest: ByteArray): String = digest.joinToString("") { "%02x".format(it) }
++
++    fun sign(event: NostrEvent, privateKey: String): NostrEvent {
++        val digest = eventDigest(event)
++        return event.copy(id = hex(digest), sig = NostrCrypto.schnorrSign(digest, privateKey))
++    }
++
++    fun validSignature(event: NostrEvent): Boolean {
++        val signature = event.sig ?: return false
++        val digest = eventDigest(event)
++        return event.id == hex(digest) && NostrCrypto.schnorrVerify(digest, signature, event.pubkey)
++    }
++
++    fun wrap(text: String, sender: NostrIdentity, recipient: String): NostrEvent {
++        val recipientTags = listOf(listOf("p", recipient))
++        val rumor = NostrEvent(
++            pubkey = sender.publicKeyHex, createdAt = (System.currentTimeMillis() / 1000).toInt(),
++            kind = 14, tags = recipientTags, content = text
++        )
++        rumor.id = hex(eventDigest(rumor))
++        val seal = sign(NostrEvent(
++            pubkey = sender.publicKeyHex, createdAt = NostrCrypto.randomizeTimestampUpToPast(),
++            kind = 13, tags = emptyList(), content = encrypt(gson.toJson(rumor), sender.privateKeyHex, recipient)
++        ), sender.privateKeyHex)
++        val (wrapPrivate, wrapPublic) = NostrCrypto.generateKeyPair()
++        return sign(NostrEvent(
++            pubkey = wrapPublic, createdAt = NostrCrypto.randomizeTimestampUpToPast(),
++            kind = 1059, tags = recipientTags, content = encrypt(gson.toJson(seal), wrapPrivate, recipient)
++        ), wrapPrivate)
++    }
++
++    /** The caller verifies outer signatures and bounds the event before decryption. */
++    fun unwrap(event: NostrEvent, recipient: NostrIdentity): NostrEvent? = runCatching {
++        val tags = listOf(listOf("p", recipient.publicKeyHex))
++        require(event.kind == 1059 && event.tags == tags)
++        val seal = gson.fromJson(decrypt(event.content, recipient.privateKeyHex, event.pubkey), NostrEvent::class.java)
++        require(seal.kind == 13 && seal.tags.isEmpty() && validSignature(seal))
++        val rumor = gson.fromJson(decrypt(seal.content, recipient.privateKeyHex, seal.pubkey), NostrEvent::class.java)
++        require(rumor.kind == 14 && rumor.pubkey == seal.pubkey && rumor.tags == tags &&
++            rumor.id == hex(eventDigest(rumor)) && rumor.sig == null)
++        rumor
++    }.getOrNull()
++
++    private fun conversationKey(privateKey: String, pubkey: String): ByteArray {
++        val shared = NostrCrypto.performECDH(privateKey, pubkey)
++        return try { mac("nip44-v2".toByteArray(), shared) } finally { shared.fill(0) }
++    }
++
++    private fun keys(conversationKey: ByteArray, nonce: ByteArray): ByteArray {
++        val result = ByteArray(76)
++        val hkdf = HKDFBytesGenerator(SHA256Digest())
++        hkdf.init(HKDFParameters.skipExtractParameters(conversationKey, nonce))
++        hkdf.generateBytes(result, 0, result.size)
++        return result
++    }
++
++    private fun mac(key: ByteArray, content: ByteArray): ByteArray {
++        val hmac = HMac(SHA256Digest())
++        hmac.init(KeyParameter(key))
++        hmac.update(content, 0, content.size)
++        return ByteArray(32).also { hmac.doFinal(it, 0) }
++    }
++
++    private fun crypt(keys: ByteArray, input: ByteArray): ByteArray {
++        val cipher = ChaCha7539Engine()
++        cipher.init(true, ParametersWithIV(KeyParameter(keys, 0, 32), keys, 32, 12))
++        return ByteArray(input.size).also { cipher.processBytes(input, 0, input.size, it, 0) }
++    }
++
++    private fun paddedLength(length: Int): Int {
++        require(length in 1..65535)
++        if (length <= 32) return 32
++        val nextPower = Integer.highestOneBit(length - 1) * 2
++        val chunk = if (nextPower <= 256) 32 else nextPower / 8
++        return ((length - 1) / chunk + 1) * chunk
++    }
++
++    internal fun encrypt(
++        text: String, privateKey: String, pubkey: String,
++        nonce: ByteArray = ByteArray(32).also(random::nextBytes)
++    ): String {
++        require(nonce.size == 32)
++        val message = text.toByteArray(Charsets.UTF_8)
++        val padded = ByteBuffer.allocate(2 + paddedLength(message.size))
++            .putShort(message.size.toShort()).put(message).array()
++        val secret = conversationKey(privateKey, pubkey)
++        val keys = keys(secret, nonce)
++        return try {
++            val cipher = crypt(keys, padded)
++            val authenticated = nonce + cipher
++            Base64.getEncoder().encodeToString(byteArrayOf(2) + authenticated + mac(keys.copyOfRange(44, 76), authenticated))
++        } finally {
++            secret.fill(0)
++            keys.fill(0)
++            padded.fill(0)
++            message.fill(0)
++        }
++    }
++
++    internal fun decrypt(payload: String, privateKey: String, pubkey: String): String {
++        require(payload.length in 132..4096)
++        val data = Base64.getDecoder().decode(payload)
++        require(data.size >= 99 && data[0] == 2.toByte())
++        val nonce = data.copyOfRange(1, 33)
++        val macStart = data.size - 32
++        val secret = conversationKey(privateKey, pubkey)
++        val keys = keys(secret, nonce)
++        try {
++            val calculated = mac(keys.copyOfRange(44, 76), data.copyOfRange(1, macStart))
++            require(MessageDigest.isEqual(calculated, data.copyOfRange(macStart, data.size)))
++            val plain = crypt(keys, data.copyOfRange(33, macStart))
++            return try {
++                val length = ByteBuffer.wrap(plain).short.toInt() and 0xffff
++                require(plain.size == 2 + paddedLength(length))
++                Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(plain, 2, length)).toString()
++            } finally { plain.fill(0) }
++        } finally {
++            secret.fill(0)
++            keys.fill(0)
++        }
++    }
++}
+diff --git a/app/src/main/java/com/bitchat/android/nostr/NostrRelayManager.kt b/app/src/main/java/com/bitchat/android/nostr/NostrRelayManager.kt
+index 5b29482..b9bb37a 100644
+--- a/app/src/main/java/com/bitchat/android/nostr/NostrRelayManager.kt
++++ b/app/src/main/java/com/bitchat/android/nostr/NostrRelayManager.kt
+@@ -85,6 +85,8 @@ class NostrRelayManager private constructor() {
+     private val connections = ConcurrentHashMap<String, WebSocket>()
+     private val reconnectJobs = ConcurrentHashMap<String, Job>()
+     private val desiredConnected = AtomicBoolean(false)
++    private val localEventActive = AtomicBoolean(false)
++    private var resumeAfterLocalEvent = false
+     private val subscriptions = ConcurrentHashMap<String, Set<String>>() // relay URL -> subscription IDs
+     private val messageHandlers = ConcurrentHashMap<String, (NostrEvent) -> Unit>()
+     
+@@ -293,16 +295,20 @@ class NostrRelayManager private constructor() {
+     // --- Internal helpers ---
+ 
+     private fun isNetworkActionAllowed(liveLocationToken: Long?): Boolean =
+-        liveLocationToken == null || LiveLocationPrivacyGate.accepts(liveLocationToken)
++        !localEventActive.get() &&
++            (liveLocationToken == null || LiveLocationPrivacyGate.accepts(liveLocationToken))
+ 
+     private fun runNetworkAction(
+         liveLocationToken: Long?,
+         action: () -> Unit
+-    ): Boolean = if (liveLocationToken == null) {
++    ): Boolean = if (!localEventActive.get() && liveLocationToken == null) {
+         action()
+         true
+     } else {
+-        LiveLocationPrivacyGate.runIfAllowed(liveLocationToken, action)
++        liveLocationToken != null && !localEventActive.get() &&
++            LiveLocationPrivacyGate.runIfAllowed(liveLocationToken) {
++                if (!localEventActive.get()) action()
++            }
+     }
+ 
+     /**
+@@ -436,7 +442,12 @@ class NostrRelayManager private constructor() {
+     /**
+      * Connect to all configured relays
+      */
++    @Synchronized
+     fun connect() {
++        if (localEventActive.get()) {
++            resumeAfterLocalEvent = true
++            return
++        }
+         desiredConnected.set(true)
+         Log.i(TAG, "Connecting to ${relaysList.size} Nostr relays")
+         scope.launch {
+@@ -455,6 +466,23 @@ class NostrRelayManager private constructor() {
+         startSubscriptionValidation()
+     }
+     
++    @Synchronized
++    fun beginLocalEvent(): Boolean {
++        if (!localEventActive.compareAndSet(false, true)) return false
++        resumeAfterLocalEvent = desiredConnected.get()
++        disconnect()
++        return true
++    }
++
++    @Synchronized
++    fun endLocalEvent() {
++        if (!localEventActive.compareAndSet(true, false)) return
++        if (resumeAfterLocalEvent) {
++            resumeAfterLocalEvent = false
++            connect()
++        }
++    }
++
+     /**
+      * Disconnect from all relays
+      */
+@@ -472,7 +500,8 @@ class NostrRelayManager private constructor() {
+         val sockets = buildList { connections.values.forEach { add(it) } }
+         connections.clear()
+         sockets.forEach { webSocket ->
+-            webSocket.close(1000, "Manual disconnect")
++            if (localEventActive.get()) webSocket.cancel()
++            else webSocket.close(1000, "Manual disconnect")
+         }
+ 
+         // Preserve logical subscriptions for controlled resets, but forget per-socket state.
+@@ -910,9 +939,9 @@ class NostrRelayManager private constructor() {
+                 val existing = connections.putIfAbsent(urlString, webSocket)
+                 when {
+                     existing != null -> webSocket.close(1000, "Duplicate connection")
+-                    !desiredConnected.get() -> {
++                    !desiredConnected.get() || localEventActive.get() -> {
+                         connections.remove(urlString, webSocket)
+-                        webSocket.close(1000, "Connection no longer desired")
++                        webSocket.cancel()
+                     }
+                 }
+             }
+diff --git a/app/src/main/java/com/bitchat/android/ui/AboutSheet.kt b/app/src/main/java/com/bitchat/android/ui/AboutSheet.kt
+index 4fc5702..c235c4c 100644
+--- a/app/src/main/java/com/bitchat/android/ui/AboutSheet.kt
++++ b/app/src/main/java/com/bitchat/android/ui/AboutSheet.kt
+@@ -306,6 +306,7 @@ fun AboutSheet(
+     isPresented: Boolean,
+     onDismiss: () -> Unit,
+     onShowDebug: (() -> Unit)? = null,
++    onShowLocalEvent: (() -> Unit)? = null,
+     modifier: Modifier = Modifier
+ ) {
+     val context = LocalContext.current
+@@ -1264,6 +1265,9 @@ fun AboutSheet(
+                             horizontalAlignment = Alignment.CenterHorizontally,
+                             verticalArrangement = Arrangement.spacedBy(12.dp)
+                         ) {
++                            if (selectedTab == AboutTab.Settings && onShowLocalEvent != null) {
++                                TextButton(onClick = onShowLocalEvent) { Text("Local Event") }
++                            }
+                             if (selectedTab == AboutTab.Settings && onShowDebug != null) {
+                                 TextButton(onClick = onShowDebug) {
+                                     Text(
+diff --git a/app/src/main/java/com/bitchat/android/ui/ChatScreen.kt b/app/src/main/java/com/bitchat/android/ui/ChatScreen.kt
+index 2a689d2..fbf7901 100644
+--- a/app/src/main/java/com/bitchat/android/ui/ChatScreen.kt
++++ b/app/src/main/java/com/bitchat/android/ui/ChatScreen.kt
+@@ -883,11 +883,17 @@ private fun ChatDialogs(
+ 
+     // About sheet
+     var showDebugSheet by remember { mutableStateOf(false) }
++    var showLocalEvent by remember { mutableStateOf(false) }
+     AboutSheet(
+         isPresented = showAppInfo,
+         onDismiss = onAppInfoDismiss,
+-        onShowDebug = { showDebugSheet = true }
++        onShowDebug = { showDebugSheet = true },
++        onShowLocalEvent = {
++            onAppInfoDismiss()
++            showLocalEvent = true
++        }
+     )
++    if (showLocalEvent) LocalEventSheet(onDismiss = { showLocalEvent = false })
+     if (showDebugSheet) {
+         com.bitchat.android.ui.debug.DebugSettingsSheet(
+             isPresented = showDebugSheet,
+diff --git a/app/src/main/java/com/bitchat/android/ui/LocalEventSheet.kt b/app/src/main/java/com/bitchat/android/ui/LocalEventSheet.kt
+new file mode 100644
+index 0000000..d554d22
+--- /dev/null
++++ b/app/src/main/java/com/bitchat/android/ui/LocalEventSheet.kt
+@@ -0,0 +1,376 @@
++package com.bitchat.android.ui
++
++import androidx.compose.foundation.layout.Arrangement
++import androidx.compose.foundation.layout.Box
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.layout.fillMaxSize
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.lazy.LazyColumn
++import androidx.compose.foundation.lazy.items
++import androidx.compose.foundation.text.selection.SelectionContainer
++import androidx.compose.material3.Button
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.OutlinedTextField
++import androidx.compose.material3.Surface
++import androidx.compose.material3.Text
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.DisposableEffect
++import androidx.compose.runtime.LaunchedEffect
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.rememberCoroutineScope
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.platform.LocalContext
++import androidx.compose.ui.unit.dp
++import androidx.compose.ui.window.Dialog
++import androidx.compose.ui.window.DialogProperties
++import com.bitchat.android.nostr.LocalEventNip17
++import com.bitchat.android.nostr.NostrEvent
++import com.bitchat.android.nostr.NostrIdentity
++import com.bitchat.android.nostr.NostrIdentityBridge
++import com.bitchat.android.nostr.NostrRelayManager
++import com.google.accompanist.permissions.ExperimentalPermissionsApi
++import com.google.accompanist.permissions.isGranted
++import com.google.accompanist.permissions.rememberPermissionState
++import com.google.gson.GsonBuilder
++import com.google.gson.JsonParser
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
++import okhttp3.OkHttpClient
++import okhttp3.Request
++import okhttp3.Response
++import okhttp3.WebSocket
++import okhttp3.WebSocketListener
++import java.net.Proxy
++import java.net.URI
++import java.time.Instant
++import java.util.concurrent.TimeUnit
++
++internal data class LocalEventProfile(val eventId: String, val relay: String, val expiresAt: Long) {
++    val room: String get() = "mish:$eventId"
++    fun expired(now: Long = Instant.now().epochSecond): Boolean = expiresAt <= now
++
++    companion object {
++        fun parse(input: String, now: Long = Instant.now().epochSecond): LocalEventProfile? = runCatching {
++            require(input.encodeToByteArray().size <= 2048)
++            val data = JsonParser.parseString(input).asJsonObject
++            require(data["type"].asString == "mish.local-event" && data["version"].toString() == "1")
++            val relay = data["relay"].asString
++            val uri = URI(relay)
++            require(data["event_id"].asJsonPrimitive.isString)
++            val id = data["event_id"].asString
++            require(Regex("[a-z0-9][a-z0-9-]{0,62}").matches(id))
++            val expires = data["expires_at"].toString().toLong()
++            require(expires in (now + 1)..253_402_300_799)
++            require(uri.scheme == "wss" && !uri.host.isNullOrBlank() && uri.rawUserInfo == null &&
++                uri.rawFragment == null && uri.rawQuery == null && (uri.port == -1 || uri.port in 1..65535))
++            LocalEventProfile(id, relay, expires)
++        }.getOrNull()
++
++        fun validText(input: String): Boolean = input.isNotBlank() && input.encodeToByteArray().size in 1..160
++    }
++}
++
++private data class EventLine(val id: String, val sender: String, val text: String, val direct: Boolean)
++
++private class LocalEventConnection(
++    private val profile: LocalEventProfile,
++    val identity: NostrIdentity,
++    private val scope: CoroutineScope
++) {
++    var status by mutableStateOf("Connecting to the event relay…")
++        private set
++    var lines by mutableStateOf(emptyList<EventLine>())
++        private set
++    var roomReady by mutableStateOf(false)
++        private set
++    var privateReady by mutableStateOf(false)
++        private set
++
++    private val gson = GsonBuilder().disableHtmlEscaping().create()
++    private val client = OkHttpClient.Builder().proxy(Proxy.NO_PROXY)
++        .followRedirects(false).followSslRedirects(false).connectTimeout(10, TimeUnit.SECONDS)
++        .pingInterval(20, TimeUnit.SECONDS).build()
++    private var socket: WebSocket? = null
++    private var active = false
++    private var attempts = 0
++    private var authId: String? = null
++    private val pending = linkedMapOf<String, EventLine>()
++
++    fun start() {
++        if (profile.expired()) {
++            status = "Event expired."
++            return
++        }
++        if (!NostrRelayManager.shared.beginLocalEvent()) {
++            status = "A Local Event is already open."
++            return
++        }
++        active = true
++        connect()
++    }
++
++    fun stop() {
++        if (!active) return
++        active = false
++        socket?.cancel()
++        socket = null
++        NostrRelayManager.shared.endLocalEvent()
++    }
++
++    fun expire() {
++        socket?.cancel()
++        socket = null
++        roomReady = false
++        privateReady = false
++        pending.clear()
++        status = "Event expired."
++    }
++
++    fun send(text: String, recipient: String): Boolean {
++        val direct = recipient.isNotEmpty()
++        if (!LocalEventProfile.validText(text) || profile.expired() ||
++            (if (direct) !privateReady else !roomReady) || pending.size >= 64) return false
++        if (direct && !Regex("[0-9a-f]{64}").matches(recipient)) {
++            status = "Enter a 64-character recipient key."
++            return false
++        }
++        val currentSocket = socket ?: return false
++        scope.launch {
++            val event = withContext(Dispatchers.Default) {
++                runCatching {
++                    if (direct) LocalEventNip17.wrap(text, identity, recipient)
++                    else signed(20000, listOf(listOf("t", profile.room)), text)
++                }.getOrNull()
++            }
++            if (event == null || gson.toJson(event).encodeToByteArray().size > 4096 ||
++                currentSocket !== socket || !write("EVENT", event)) {
++                status = "Message could not be sent."
++                return@launch
++            }
++            pending[event.id] = EventLine(event.id, identity.publicKeyHex, text, direct)
++        }
++        return true
++    }
++
++    private fun connect() {
++        if (!active || profile.expired()) return
++        val request = runCatching { Request.Builder().url(profile.relay).build() }.getOrNull()
++        if (request == null) {
++            status = "The event relay URL is invalid."
++            return
++        }
++        socket = client.newWebSocket(request, object : WebSocketListener() {
++            override fun onOpen(webSocket: WebSocket, response: Response) {
++                scope.launch {
++                    if (webSocket !== socket) return@launch
++                    write("REQ", "room", mapOf("kinds" to listOf(20000), "#t" to listOf(profile.room), "limit" to 0))
++                }
++            }
++
++            override fun onMessage(webSocket: WebSocket, text: String) {
++                if (text.encodeToByteArray().size > 8192) {
++                    webSocket.cancel()
++                    return
++                }
++                scope.launch {
++                    if (webSocket === socket && !profile.expired()) receive(text, webSocket)
++                }
++            }
++
++            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
++                webSocket.close(1000, null)
++                disconnected(webSocket)
++            }
++
++            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
++                disconnected(webSocket)
++            }
++        })
++    }
++
++    private fun disconnected(closed: WebSocket) {
++        scope.launch {
++            if (closed !== socket || !active) return@launch
++            socket = null
++            roomReady = false
++            privateReady = false
++            pending.clear()
++            authId = null
++            status = "Relay disconnected. Retrying with normal certificate validation."
++            delay(1000L * (1 shl attempts.coerceAtMost(4)))
++            attempts = (attempts + 1).coerceAtMost(4)
++            connect()
++        }
++    }
++
++    private fun signed(kind: Int, tags: List<List<String>>, text: String): NostrEvent = LocalEventNip17.sign(
++        NostrEvent(pubkey = identity.publicKeyHex, createdAt = Instant.now().epochSecond.toInt(),
++            kind = kind, tags = tags, content = text), identity.privateKeyHex
++    )
++
++    private fun write(vararg frame: Any): Boolean {
++        if (!active || profile.expired()) return false
++        return socket?.send(gson.toJson(frame)) == true
++    }
++
++    private suspend fun receive(text: String, source: WebSocket) {
++        val frame = runCatching { JsonParser.parseString(text).asJsonArray }.getOrNull() ?: return
++        if (frame.size() < 2 || !frame[0].isJsonPrimitive) return
++        when (frame[0].asString) {
++            "AUTH" -> {
++                val challenge = runCatching { frame[1].asString }.getOrNull() ?: return
++                if (challenge.encodeToByteArray().size !in 1..1024) return
++                val auth = withContext(Dispatchers.Default) {
++                    signed(22242, listOf(listOf("relay", profile.relay), listOf("challenge", challenge)), "")
++                }
++                if (source !== socket) return
++                authId = auth.id
++                privateReady = false
++                write("AUTH", auth)
++            }
++            "OK" -> {
++                if (frame.size() < 3 || !frame[1].isJsonPrimitive || !frame[2].isJsonPrimitive) return
++                val id = frame[1].asString
++                val accepted = frame[2].asBoolean
++                if (id == authId) {
++                    authId = null
++                    if (accepted) write("REQ", "dm", mapOf("kinds" to listOf(1059), "#p" to listOf(identity.publicKeyHex)))
++                    else status = "Relay declined private authentication."
++                } else if (id in pending) {
++                    val line = pending.remove(id)
++                    if (accepted && line != null) append(line)
++                    status = if (accepted) "Accepted by this relay." else "Message rejected by this relay."
++                }
++            }
++            "EOSE" -> {
++                if (!frame[1].isJsonPrimitive) return
++                attempts = 0
++                if (frame[1].asString == "room") roomReady = true
++                if (frame[1].asString == "dm") privateReady = true
++                if (roomReady && privateReady) status = "Room and private messages connected."
++                else if (roomReady) status = "Room connected. Authenticating private messages…"
++            }
++            "CLOSED" -> {
++                if (!frame[1].isJsonPrimitive) return
++                if (frame[1].asString == "room") roomReady = false
++                if (frame[1].asString == "dm") privateReady = false
++                status = "The relay closed a subscription."
++            }
++            "EVENT" -> {
++                if (frame.size() != 3 || !frame[1].isJsonPrimitive) return
++                val sub = frame[1].asString
++                val line = withContext(Dispatchers.Default) {
++                    runCatching {
++                        val event = gson.fromJson(frame[2], NostrEvent::class.java)
++                        if (!LocalEventNip17.validSignature(event)) return@runCatching null
++                        val direct = sub == "dm" && event.kind == 1059
++                        val message = if (direct) LocalEventNip17.unwrap(event, identity) else
++                            event.takeIf { sub == "room" && it.kind == 20000 && it.tags.filter { tag -> tag.firstOrNull() == "t" } == listOf(listOf("t", profile.room)) &&
++                                it.tags.none { tag -> tag.firstOrNull() == "g" } }
++                        message?.takeIf { LocalEventProfile.validText(it.content) }
++                            ?.let { EventLine(it.id, it.pubkey, it.content, direct) }
++                    }.getOrNull()
++                }
++                if (source === socket && line != null && !profile.expired()) append(line)
++            }
++        }
++    }
++
++    private fun append(line: EventLine) {
++        if (lines.none { it.id == line.id }) lines = (lines + line).takeLast(250)
++    }
++}
++
++@OptIn(ExperimentalPermissionsApi::class)
++@Composable
++internal fun LocalEventSheet(onDismiss: () -> Unit) {
++    val context = LocalContext.current
++    val scope = rememberCoroutineScope()
++    var payload by remember { mutableStateOf("") }
++    var pending by remember { mutableStateOf<LocalEventProfile?>(null) }
++    var joined by remember { mutableStateOf<LocalEventProfile?>(null) }
++    var connection by remember { mutableStateOf<LocalEventConnection?>(null) }
++    var error by remember { mutableStateOf("") }
++    var scanning by remember { mutableStateOf(false) }
++    var text by remember { mutableStateOf("") }
++    var recipient by remember { mutableStateOf("") }
++    val permission = rememberPermissionState(android.Manifest.permission.CAMERA)
++
++    fun review(raw: String) {
++        pending = LocalEventProfile.parse(raw)
++        error = if (pending == null) "Invalid or expired Local Event QR code." else ""
++    }
++
++    LaunchedEffect(joined) {
++        val profile = joined ?: return@LaunchedEffect
++        val identity = withContext(Dispatchers.IO) {
++            runCatching { NostrIdentityBridge.deriveIdentity("mish-event|${profile.eventId}", context) }.getOrNull()
++        }
++        if (identity == null) { error = "Could not create an event key."; return@LaunchedEffect }
++        connection = LocalEventConnection(profile, identity, scope)
++        connection?.start()
++        while (!profile.expired()) delay(1000)
++        connection?.expire()
++    }
++    DisposableEffect(Unit) { onDispose { connection?.stop() } }
++
++    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
++        Surface(modifier = Modifier.fillMaxSize()) {
++            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
++                Row {
++                    Text("Local Event", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
++                    Button(onClick = onDismiss) { Text(if (joined == null) "Close" else "Leave event") }
++                }
++                val relay = connection
++                if (relay != null) {
++                    Text(relay.status)
++                    Text("Your DM key")
++                    SelectionContainer { Text(relay.identity.publicKeyHex) }
++                    LazyColumn(Modifier.weight(1f)) {
++                        items(relay.lines, key = { it.id }) { line ->
++                            Button(onClick = { recipient = line.sender }) {
++                                Text("${if (line.direct) "DM" else "Room"} ${line.sender.take(12)}")
++                            }
++                            SelectionContainer { Text(line.text) }
++                        }
++                    }
++                    OutlinedTextField(recipient, { recipient = it.lowercase() },
++                        label = { Text("Recipient hex key (empty for Room)") }, modifier = Modifier.fillMaxWidth())
++                    OutlinedTextField(text, { text = it }, label = { Text("Message (${text.encodeToByteArray().size}/160 bytes)") },
++                        modifier = Modifier.fillMaxWidth())
++                    Button(onClick = { if (relay.send(text, recipient)) text = "" },
++                        enabled = LocalEventProfile.validText(text) && if (recipient.isEmpty()) relay.roomReady else relay.privateReady) {
++                        Text("Send")
++                    }
++                } else if (scanning && permission.status.isGranted) {
++                    Box(Modifier.weight(1f)) { ScannerView { raw -> scanning = false; review(raw) } }
++                    Button(onClick = { scanning = false }) { Text("Cancel scan") }
++                } else {
++                    Button(onClick = {
++                        if (permission.status.isGranted) scanning = true else permission.launchPermissionRequest()
++                    }) { Text("Scan QR code") }
++                    OutlinedTextField(payload, { payload = it }, label = { Text("Or paste the QR payload") },
++                        modifier = Modifier.fillMaxWidth())
++                    Button(onClick = { review(payload) }) { Text("Review enrollment") }
++                    if (error.isNotEmpty()) Text(error)
++                    pending?.let { profile ->
++                        Text("Event ${profile.eventId}")
++                        Text(profile.relay)
++                        Text("Expires ${Instant.ofEpochSecond(profile.expiresAt)}")
++                        Text("Connect directly to this event relay on Wi-Fi.")
++                        Button(onClick = { joined = profile; pending = null }) { Text("Confirm and connect") }
++                        Button(onClick = { pending = null }) { Text("Cancel enrollment") }
++                    }
++                }
++            }
++        }
++    }
++}
+diff --git a/app/src/main/java/com/bitchat/android/ui/VerificationSheet.kt b/app/src/main/java/com/bitchat/android/ui/VerificationSheet.kt
+index fca1639..e5cdba0 100644
+--- a/app/src/main/java/com/bitchat/android/ui/VerificationSheet.kt
++++ b/app/src/main/java/com/bitchat/android/ui/VerificationSheet.kt
+@@ -406,7 +406,7 @@ private fun ScanTabContent(
+ }
+ 
+ @Composable
+-private fun ScannerView(
++internal fun ScannerView(
+     onScan: (String) -> Unit
+ ) {
+     val context = LocalContext.current
+diff --git a/app/src/test/kotlin/com/bitchat/android/nostr/LocalEventNip17Test.kt b/app/src/test/kotlin/com/bitchat/android/nostr/LocalEventNip17Test.kt
+new file mode 100644
+index 0000000..1514698
+--- /dev/null
++++ b/app/src/test/kotlin/com/bitchat/android/nostr/LocalEventNip17Test.kt
+@@ -0,0 +1,93 @@
++package com.bitchat.android.nostr
++
++import com.bitchat.android.ui.LocalEventProfile
++import com.google.gson.GsonBuilder
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class LocalEventNip17Test {
++    private val alice = NostrIdentity.fromPrivateKey("1".padStart(64, '0'))
++    private val bob = NostrIdentity.fromPrivateKey("2".padStart(64, '0'))
++    private val gson = GsonBuilder().disableHtmlEscaping().create()
++
++    @Test
++    fun matchesNip44ReferenceVector() {
++        val nonce = ByteArray(32).also { it[31] = 1 }
++        val expected = "AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABee0G5VSK0/9YypIObAtDKfYEAjD35uVkHyB0F4DwrcNaCXlCWZKaArsGrY6M9wnuTMxWfp1RTN9Xga8no+kF5Vsb"
++        assertEquals(expected, LocalEventNip17.encrypt("a", alice.privateKeyHex, bob.publicKeyHex, nonce))
++        assertEquals("a", LocalEventNip17.decrypt(expected, bob.privateKeyHex, alice.publicKeyHex))
++    }
++
++    @Test
++    fun roomUsesCanonicalNip01EvenWithUnicodeSeparators() {
++        val event = LocalEventNip17.sign(
++            NostrEvent(pubkey = alice.publicKeyHex, createdAt = 1_700_000_000, kind = 20000,
++                tags = listOf(listOf("t", "mish:demo")), content = "Line\u2028one; literal \\u2028; escape \\\u2029"),
++            alice.privateKeyHex
++        )
++        assertEquals("e86589eb90d496c8126c6dd30eabd077a02ee10eb9e48125c1468cd170dee1f8", event.id)
++        assertTrue(LocalEventNip17.validSignature(event))
++    }
++
++    @Test
++    fun referenceFixtureValidatesEnrollmentAndSignedFrames() {
++        val fixture = checkNotNull(javaClass.getResourceAsStream("/local-event-v1.json")).reader().use {
++            com.google.gson.JsonParser.parseReader(it).asJsonObject
++        }
++        val profile = checkNotNull(
++            LocalEventProfile.parse(fixture["enrollment"].toString(), fixture["now"].asLong)
++        )
++        assertEquals("mish:demo", profile.room)
++
++        fun event(frame: String): NostrEvent {
++            val event = gson.fromJson(fixture[frame].asJsonArray[1], NostrEvent::class.java)
++            assertTrue(LocalEventNip17.validSignature(event))
++            return event
++        }
++
++        assertEquals(listOf(listOf("t", profile.room)), event("room_frame").tags)
++        assertTrue(event("auth_frame").tags.contains(listOf("relay", profile.relay)))
++        val recipient = NostrIdentity.fromPrivateKey(fixture["dm_test_recipient_secret_key"].asString)
++        val opened = checkNotNull(LocalEventNip17.unwrap(event("dm_frame"), recipient))
++        assertEquals(fixture["dm_expected_sender_pubkey"].asString, opened.pubkey)
++        assertEquals(fixture["dm_expected_rumor_id"].asString, opened.id)
++        assertEquals(fixture["dm_expected_content"].asString, opened.content)
++    }
++
++    @Test
++    fun giftWrapsAndRoomEventsMeetAdmissionLimit() {
++        assertFalse(LocalEventProfile.validText("🧭".repeat(41)))
++        for (text in listOf("a", "🧭".repeat(40), "\u0001".repeat(160))) {
++            assertTrue(LocalEventProfile.validText(text))
++            val wrapped = LocalEventNip17.wrap(text, alice, bob.publicKeyHex)
++            assertEquals(1059, wrapped.kind)
++            assertEquals(listOf(listOf("p", bob.publicKeyHex)), wrapped.tags)
++            assertTrue(gson.toJson(wrapped).encodeToByteArray().size <= 4096)
++            assertTrue(LocalEventNip17.validSignature(wrapped))
++            assertEquals(text, LocalEventNip17.unwrap(wrapped, bob)?.content)
++            assertNull(LocalEventNip17.unwrap(wrapped, alice))
++            val room = LocalEventNip17.sign(
++                NostrEvent(pubkey = alice.publicKeyHex, createdAt = 1_700_000_000, kind = 20000,
++                    tags = listOf(listOf("t", "mish:demo")), content = text), alice.privateKeyHex
++            )
++            assertTrue(LocalEventNip17.validSignature(room))
++            assertTrue(gson.toJson(room).encodeToByteArray().size <= 4096)
++        }
++    }
++
++    @Test
++    fun enrollmentValidatesVersionUrlAndExpiry() {
++        val valid = """{"type":"mish.local-event","version":1,"event_id":"camp-a","relay":"wss://192.0.2.1/relay","expires_at":1700003600}"""
++        val now = 1_700_000_000L
++        assertEquals("mish:camp-a", LocalEventProfile.parse(valid, now)?.room)
++        for ((from, to) in listOf(
++            "wss://" to "ws://", "192.0.2.1" to "user@192.0.2.1", "/relay" to "/relay#other",
++            "1700003600" to "1700000000", "camp-a" to "Camp-A", "\"version\":1" to "\"version\":2"
++        )) {
++            assertNull(LocalEventProfile.parse(valid.replace(from, to), now))
++        }
++    }
++}
