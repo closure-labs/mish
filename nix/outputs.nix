@@ -40,6 +40,9 @@ in
       mish-control = pkgs.mish-control;
     }
     // lib.optionalAttrs (builtins.elem system linuxSystems) {
+      mish-event-relay = pkgs.mish-event-relay;
+      mish-event-gateway = pkgs.mish-event-gateway;
+      mish-event-web = pkgs.mish-event-web;
       supply-drop-bbs = pkgs.supply-drop-bbs;
       retibbs = pkgs.retibbs;
       reticulum = pkgs.rns;

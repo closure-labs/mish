@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Called after successful checks, within nix develop. Builds exactly the native
-# validation aggregate for complete evidence; no cross compilation.
+# Runs within nix develop. The native validation aggregate realizes every check
+# for the current architecture and records the exact outputs as evidence.
 system=${SYSTEM:-$(nix eval --impure --raw --expr builtins.currentSystem)}
 mkdir -p artifacts
-nix build --no-link --print-out-paths --accept-flake-config \
+nix build -L --no-link --print-out-paths --accept-flake-config \
   ".#packages.$system.mish-control" \
   ".#packages.$system.mish-validation" > artifacts/validation-roots.txt
 proof=$(nix path-info --accept-flake-config ".#packages.$system.mish-validation")

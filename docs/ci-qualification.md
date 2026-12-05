@@ -30,7 +30,7 @@ also renders the dependency graph. Policy drift fails CI.
 
 | Qualification | Evidence | Limit |
 |---|---|---|
-| Software validated | Both native checks: all-system evaluation, Rust tests/format/Clippy, schemas, CLI, module/workflow checks; x86 includes booted VM | Evaluation, realized checks and VM execution remain separately reported |
+| Software validated | One shared all-system evaluation and native validation on x86 and ARM. The x86 checks include the appliance and event VMs, terminal HTTPS and signed Nostr wire tests, and the two-relay simulated backhaul. | Evaluation and the exact realized check outputs remain separately recorded. |
 | Image built | Same-revision native checks, image realization and complete checksums | A built image does not qualify physical hardware |
 | Hardware qualified | Reviewed target/image-specific commissioning and resilience record | Remains open until real mini-PC/radios and Pi 4 tests pass |
 | Field qualified | Reviewed eight-hour rehearsal and measured RF/resource results | Remains open until pilot acceptance passes |

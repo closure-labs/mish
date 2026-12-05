@@ -31,10 +31,15 @@ jobs:
           restore-store: 'false'
       - name: Validate gate policy and record qualification dependencies
         run: nix develop --accept-flake-config --command python .github/scripts/qualification.py
+      - name: Evaluate all supported systems and checks once
+        shell: bash
+        run: nix flake check --all-systems --no-build --accept-flake-config 2>&1 | tee artifacts/evaluation.log
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: qualification-${{ github.workflow }}-${{ github.sha }}
-          path: artifacts/qualification*
+          path: |
+            artifacts/qualification*
+            artifacts/evaluation.log
           if-no-files-found: error
           retention-days: 14
   checks:
@@ -61,34 +66,28 @@ jobs:
           public-key: ${{ vars.CACHIX_PUBKEY || 'mish.cachix.org-1:TVqZ5PamlcnYEpNEJtBz7xNmS7H5X/gXQXYVeDBD4FY=' }}
           restore-store: ${{ inputs.cold-cache != true }}
           token: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.CACHIX_TOKEN || '' }}
-      - name: Evaluate all supported systems and checks
-        id: evaluation
-        shell: bash
-        run: nix flake check --all-systems --no-build --accept-flake-config 2>&1 | tee evaluation.log
-      - name: Native Rust tests, format, clippy, and checks (x86 includes VM)
+      - name: Realize native checks and record validation evidence
         id: native
         shell: bash
-        run: nix flake check -L --accept-flake-config 2>&1 | tee native-checks.log
-      - name: Realize validation evidence and cache roots
         env:
           SYSTEM: ${{ matrix.system }}
           MISH_CACHE_UPLOAD: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-        run: nix develop --accept-flake-config --command bash .github/scripts/cache-outputs.sh
+        run: nix develop --accept-flake-config --command bash .github/scripts/cache-outputs.sh 2>&1 | tee native-checks.log
       - name: Record validation scope
         if: always()
         env:
           SYSTEM: ${{ matrix.system }}
           SOURCE_REVISION: ${{ github.sha }}
-          EVALUATION_RESULT: ${{ steps.evaluation.outcome }}
+          EVALUATION_RESULT: ${{ needs.qualify.result }}
           NATIVE_RESULT: ${{ steps.native.outcome }}
         run: |
           {
             printf 'Source: %s\n\nArchitecture: %s\n\n' "$SOURCE_REVISION" "$SYSTEM"
             printf '| Validation | Result |\n|---|---|\n'
-            printf '| All-system evaluation | %s |\n| Native package and checks | %s |\n' "$EVALUATION_RESULT" "$NATIVE_RESULT"
+            printf '| Shared policy and all-system evaluation | %s |\n| Native package and checks | %s |\n' "$EVALUATION_RESULT" "$NATIVE_RESULT"
             printf '\nNative package checks run Rust tests, rustfmt, and clippy with warnings denied.\n'
             if [ "$SYSTEM" = x86_64-linux ]; then
-              printf '\nNative checks include the booted appliance VM and snapshot recovery scenario.\n'
+              printf '\nNative checks include the appliance and event VMs, terminal HTTPS and signed Nostr wire tests, and the two-relay simulated backhaul.\n'
             fi
             printf '\nImage realization and physical hardware acceptance are separate gates.\n'
             printf 'Signed Cachix substitutes may reuse exact package and check derivations. See validation-manifest.json for output identities.\n'
@@ -99,7 +98,6 @@ jobs:
         with:
           name: checks-${{ matrix.system }}-${{ github.sha }}-${{ github.run_attempt }}
           path: |
-            evaluation.log
             native-checks.log
             artifacts/cache-policy.json
             artifacts/validation-*
