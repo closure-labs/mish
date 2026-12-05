@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import runpy
 import socket
+import ssl
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -54,12 +55,13 @@ class Site:
     relay_port: int
     instance: str
     processes: ExitStack
+    edge_port: int | None = None
+    tls: ssl.SSLContext | None = None
 
     @property
     def relay_url(self):
-        # This test exercises the relay's loopback backend. The configured WSS
-        # URI still has to match the client's signed NIP-42 challenge response.
-        return f"wss://127.0.0.1:{self.relay_port}/relay"
+        # Both connection modes sign the configured WSS URI for NIP-42.
+        return f"wss://127.0.0.1:{self.edge_port or self.relay_port}/relay"
 
     @property
     def relay(self):
@@ -114,9 +116,9 @@ bridge_enabled = true
             [sys.executable, GATEWAY, "--make-identity", self.path / "identity"], text=True,
         ).strip()
 
-    def run(self, name, *command):
+    def run(self, name, *command, env=None):
         with (self.path / f"{name}.log").open("ab") as log:
-            process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
+            process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, env=env)
         self.processes.callback(stop, process)
         return process
 
@@ -140,6 +142,8 @@ bridge_enabled = true
         return self.run("gateway", sys.executable, GATEWAY, "--config", self.path / "gateway.json")
 
     def connect(self):
+        if self.tls is not None:
+            return WIRE.open_relay(self.relay_url, self.tls)
         return WIRE.open_relay(f"ws://127.0.0.1:{self.relay_port}", tls=None)
 
     def status(self):
@@ -174,7 +178,59 @@ def authenticate(client, site, secret):
     WIRE.authenticate(client, site.relay_url, WIRE.challenge(client), secret)
 
 
-def exercise(site_a, site_b, bridge_b, expires, clients):
+def start_edge(sites, directory):
+    certificate = directory / "relay-ca.pem"
+    private_key = directory / "relay-key.pem"
+    subprocess.run([
+        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-noenc", "-days", "1",
+        "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+        "-keyout", private_key, "-out", certificate,
+    ], check=True, capture_output=True, timeout=10)
+    tls = ssl.create_default_context(cafile=certificate)
+    caddy_config = directory / "Caddyfile"
+    config = """{
+    admin off
+    persist_config off
+    auto_https off
+    ocsp_stapling off
+    servers {
+        protocols h1 h2
+    }
+}
+"""
+    for site in sites:
+        site.tls = tls
+        config += f"""https://127.0.0.1:{site.edge_port} {{
+    bind 127.0.0.1
+    tls {json.dumps(str(certificate))} {json.dumps(str(private_key))}
+    handle /relay {{
+        rewrite * /
+        reverse_proxy 127.0.0.1:{site.relay_port}
+    }}
+}}
+"""
+    caddy_config.write_text(config)
+    edge = sites[0].run(
+        "edge", "caddy", "run", "--config", caddy_config, "--adapter", "caddyfile",
+        env={**os.environ, "XDG_DATA_HOME": str(directory), "XDG_CONFIG_HOME": str(directory)},
+    )
+
+    def listening():
+        if edge.poll() is not None:
+            raise RuntimeError("Caddy exited before the TLS listeners were ready")
+        for site in sites:
+            try:
+                with socket.create_connection(("127.0.0.1", site.edge_port), timeout=0.5):
+                    pass
+            except OSError:
+                return False
+        return True
+
+    wait_for("Caddy TLS listeners", listening, seconds=10)
+    return certificate
+
+
+def exercise(site_a, site_b, bridge_b, clients):
     alice, bob, observer = (PrivateKey(bytes([value]) * 32) for value in (1, 2, 3))
     send_a, send_b, room_a, room_b, inbox_a, inbox_b, stranger = [
         clients.enter_context(site.connect())
@@ -245,17 +301,75 @@ def exercise(site_a, site_b, bridge_b, expires, clients):
     WIRE.assert_idle(stranger)
     print("Passed offline DM recovery, live room expiry, recipient-only replay, and no peer echo", flush=True)
 
+
+def probe_report(command):
+    return json.loads(subprocess.check_output(command, text=True, timeout=20))
+
+
+def prepare_probe(executable, site, certificate, expires):
+    enrollment = site.path / "enrollment.json"
+    enrollment.write_text(json.dumps({
+        "type": "mish.local-event", "version": 1, "event_id": EVENT,
+        "expires_at": expires, "relay": site.relay_url,
+    }))
+    secret = site.path / "probe.key"
+    public_key = probe_report([executable, "keygen", secret])["public_key"]
+    command = [executable, "--enrollment", enrollment, "--ca", certificate, "--timeout", "12"]
+    return site, command, secret, public_key
+
+
+def exercise_field_probe(executable, sites, certificate, expires):
+    a, b = [prepare_probe(executable, site, certificate, expires) for site in sites]
+    run_id = uuid.uuid4().hex
+    for sender, receiver in ((a, b), (b, a)):
+        _, send, send_key, sender_pub = sender
+        destination, receive, receive_key, recipient_pub = receiver
+        listener_log = destination.path / "probe-room-listen.log"
+        with listener_log.open("wb") as diagnostics:
+            listener = subprocess.Popen(
+                [*receive, "room-listen", receive_key, run_id, sender_pub],
+                stdout=subprocess.PIPE, stderr=diagnostics, text=True,
+            )
+        destination.processes.callback(stop, listener)
+        wait_for("field probe room subscription", lambda: (
+            listener.poll() is not None or "Room subscription ready." in listener_log.read_text()
+        ), seconds=8)
+        assert listener.poll() is None, listener_log.read_text()
+
+        sent = probe_report([*send, "room-send", send_key, run_id])
+        stdout, _ = listener.communicate(timeout=15)
+        assert listener.returncode == 0, listener_log.read_text()
+        assert json.loads(stdout)["nostr_event_id"] == sent["nostr_event_id"]
+
+        # Wait for peer admission before the receiving client's first inbox session.
+        received_before = destination.relay.request("GET", "/status")["accepted_peer"]
+        sent = probe_report([*send, "dm-send", send_key, run_id, recipient_pub])
+        event_id = sent["nostr_event_id"]
+        wait_for("field probe offline DM peer admission", lambda: (
+            destination.relay.request("GET", "/status")["accepted_peer"] > received_before
+        ), seconds=12)
+        received = probe_report([*receive, "dm-recv", receive_key, run_id, sender_pub, event_id])
+        assert received["nostr_event_id"] == event_id
+    print("Passed packaged field probe with WSS, signed rooms and offline encrypted DMs in both directions",
+          flush=True)
+
+
+def check_expiry(sites, expires, clients):
+    readers = [clients.enter_context(site.connect()) for site in sites]
+    for reader in readers:
+        WIRE.challenge(reader)
+        assert WIRE.subscribe(reader, "room", ROOM_FILTER) == []
     wait_for(
-        "gateway expiry", lambda: all(site.status().get("expired") for site in (site_a, site_b)),
+        "gateway expiry", lambda: all(site.status().get("expired") for site in sites),
         seconds=max(5, expires - time.time() + 5),
     )
-    for reader in (room_a, room_b):
+    for reader in readers:
         try:
             WIRE.receive(reader)
         except ConnectionClosed:
             continue
         raise AssertionError("event WebSocket remained usable after expiry")
-    for site in (site_a, site_b):
+    for site in sites:
         try:
             with site.connect():
                 raise AssertionError("event relay accepted a connection after expiry")
@@ -264,19 +378,22 @@ def exercise(site_a, site_b, bridge_b, expires, clients):
     print("Passed joint gateway and relay expiry", flush=True)
 
 
-def run(relay_binary, seconds):
+def run(relay_binary, seconds, field_probe=None):
     with TemporaryDirectory(prefix="mish-pair-") as directory, ExitStack() as processes:
+        directory = Path(directory)
         now = int(time.time())
         expires = now + seconds
-        # Bind all three ephemeral ports at once so they cannot collide.
+        # Bind all ephemeral ports at once so they cannot collide.
         with ExitStack() as sockets:
-            listeners = [sockets.enter_context(socket.socket()) for _ in range(3)]
+            listeners = [sockets.enter_context(socket.socket()) for _ in range(5 if field_probe else 3)]
             for listener in listeners:
                 listener.bind(("127.0.0.1", 0))
-            port_a, port_b, link_port = [listener.getsockname()[1] for listener in listeners]
-        sites = [Site(Path(directory) / label, port, f"mish-{uuid.uuid4().hex[:10]}", processes)
+            port_a, port_b, link_port, *edge_ports = [listener.getsockname()[1] for listener in listeners]
+        sites = [Site(directory / label, port, f"mish-{uuid.uuid4().hex[:10]}", processes)
                  for label, port in (("a", port_a), ("b", port_b))]
         a, b = sites
+        for site, port in zip(sites, edge_ports):
+            site.edge_port = port
         try:
             key_a = a.configure(now - 1, expires, link_port, is_listener=True)
             key_b = b.configure(now - 1, expires, link_port, is_listener=False)
@@ -284,11 +401,17 @@ def run(relay_binary, seconds):
             b.start(relay_binary, expires, key_a)
             wait_for("relay sockets", lambda: all(site.relay.socket_path.exists() for site in sites))
             time.sleep(1)  # Let both RNS daemons establish their shared sockets.
+            if field_probe:
+                certificate = start_edge(sites, directory)
             a.bridge()
             bridge_b = b.bridge()
             wait_for("authenticated Reticulum link", lambda: all(site.status().get("peer_connected") for site in sites))
             with ExitStack() as clients:
-                exercise(a, b, bridge_b, expires, clients)
+                exercise(a, b, bridge_b, clients)
+            if field_probe:
+                exercise_field_probe(field_probe, sites, certificate, expires)
+            with ExitStack() as clients:
+                check_expiry(sites, expires, clients)
         except Exception:
             for site in sites:
                 print(f"{site.path.name}: {site.status()}", file=sys.stderr)
@@ -301,5 +424,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("relay", type=Path, help="path to the built nostr-rs-relay binary")
     parser.add_argument("--seconds", type=int, default=100, help="event window for the exercise")
+    parser.add_argument("--field-probe", type=Path,
+                        help="test the packaged probe over Caddy WSS (requires caddy and openssl on PATH)")
     args = parser.parse_args()
-    run(args.relay.resolve(strict=True), args.seconds)
+    run(args.relay.resolve(strict=True), args.seconds,
+        args.field_probe.resolve(strict=True) if args.field_probe else None)

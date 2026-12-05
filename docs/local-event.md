@@ -42,3 +42,50 @@ Public room notes use Nostr kind `20000` with tag `t=mish:<event-id>` and are li
 - For the physical run, isolate the two LANs, disconnect WAN, and prevent direct phone-to-phone BLE with distance or shielding. With two USB RNodes and foreground iOS and Android, send a room note and a DM both ways and repeat with the recipient offline. Observe relay acceptance, peer receipt and client display independently. Record attempts, delivered count, latency to peer and client, and radio airtime on the exact regional profile. Verify no public-relay traffic and a clean reset. Repeat the message flows for each additional client platform.
 
 The BLE and flashing milestones follow physical USB qualification. A Linux BlueZ peer needs active BitChat GATT interoperability with foreground phones before locked-screen experiments. Bench-test Bitle separately on its documented board. A stock RNode is the modem in this setup. An operator flashing workflow depends on a qualified board, a pinned firmware digest, exclusive serial ownership during `rnodeconf`, and firmware and parameter readback before transmit. Host Bluetooth and Wi-Fi modem links and chipset-specific expansion cards each need independent qualification.
+
+## Run the terminal probe at both sites
+
+Use `mish-event-probe` to verify WSS, relay admission, and cross-site delivery before the foreground phone trial. The flake exposes it for x86-64 and ARM64 Linux and Apple Silicon macOS. Install it and its dependencies before disconnecting the WAN.
+
+```sh
+nix profile install path:.#mish-event-probe --max-jobs 1 --cores 1
+```
+
+At each site, use a terminal on that site's event LAN with the local relay name in DNS. Save the site's enrollment JSON and transfer it to that terminal. Use the normal trust store or add `--ca /path/to/event-ca.pem` before the subcommand if using a private event CA. The probe verifies the certificate chain and relay name.
+
+```sh
+# Run on the gateway. Copy the JSON to the terminal on this LAN.
+mish-event enroll --json > site.json
+
+# Run on the terminal. Use a new directory and key for each trial.
+trial_dir=$(mktemp -d)
+mish-event-probe keygen "$trial_dir/probe.key"
+```
+
+Exchange the printed `public_key` values before the test, keeping each probe key at its own site. Agree on a fresh run ID for each direction, such as `radio-a-to-b-01`. In the examples below, set `peer` to the other site's public key and `run` to the run ID at both sites. Use the local `site.json` and key at each terminal. The event must be active at both sites.
+
+1. Start the room listener at site B. Wait for it to report that it is listening, then send from site A while the listener is still running.
+
+   ```sh
+   # B
+   mish-event-probe --enrollment site.json room-listen "$trial_dir/probe.key" "$run" "$peer" > room-received.json
+
+   # A
+   mish-event-probe --enrollment site.json room-send "$trial_dir/probe.key" "$run" > room-accepted.json
+   ```
+
+2. With no probe running for the recipient at site B, send a DM from site A. Record the `nostr_event_id` from `dm-accepted.json` after local acceptance. Keep the recipient disconnected until the sender's bridge reports peer receipt or site B's relay reports peer admission. Run this step with no other test traffic so the counter change belongs to this DM. At site B, set `wrap_id` to the recorded ID and start the recipient. The probe requires the exact gift wrap to come from stored history and verifies the decrypted sender and run ID. It checks that the stored event is inaccessible to both an unauthenticated connection and an unrelated authenticated identity.
+
+   ```sh
+   # A
+   mish-event-probe --enrollment site.json dm-send "$trial_dir/probe.key" "$run" "$peer" > dm-accepted.json
+
+   # B, after peer admission
+   mish-event-probe --enrollment site.json dm-recv "$trial_dir/probe.key" "$run" "$peer" "$wrap_id" > dm-received.json
+   ```
+
+3. Swap A and B and repeat with a fresh run ID. Save each direction's reports under different names. In each send/receive pair the `mish_event_id`, `run_id` and `nostr_event_id` must match. Keep the reports with the gateway status snapshots and airtime measurements for that direction. The two terminals need access only to their own WSS relays.
+
+The send report records local acceptance and the receive report records delivery to the terminal. Use the bridge counters to measure peer receipt and repeat the message flows on foreground phones to qualify the clients. A timeout or protocol failure exits nonzero. Relay operations wait up to 120 seconds by default. Set `--timeout` before the subcommand to choose a different limit. Delete the disposable key files when the trial is over.
+
+The hosted x86 backhaul check runs the same probe in both directions through two WSS endpoints and the simulated Reticulum link. To include the probe when running `tests/event-backhaul.py` manually, pass `--field-probe /path/to/mish-event-probe` and put Caddy and OpenSSL on `PATH`.
