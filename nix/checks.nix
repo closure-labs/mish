@@ -190,15 +190,17 @@ lib.genAttrs linuxSystems (
         pkgs.runCommand "mish-event-gateway-check"
           {
             nativeBuildInputs = [
-              pkgs.python3
+              (pkgs.python3.withPackages (ps: [ ps.cryptography ]))
               pkgs.mish-event-gateway
             ];
             PYTHONDONTWRITEBYTECODE = "1";
           }
           ''
-            mish-event-gateway --make-identity "$TMPDIR/reticulum-identity" | grep -E '^[0-9a-f]{32}$'
+            identity=$(mish-event-gateway --make-identity "$TMPDIR/reticulum-identity")
+            printf '%s\n' "$identity" | grep -E '^[0-9a-f]{32}$'
             test "$(stat -c '%a' "$TMPDIR/reticulum-identity")" = 600
-            python -m unittest discover -s ${../apps/mish-event} -p test_gateway.py -v
+            test "$(mish-event-gateway --inspect-identity "$TMPDIR/reticulum-identity")" = "$identity"
+            python -m unittest discover -s ${../apps/mish-event} -p 'test_*.py' -v
             touch "$out"
           '';
       mesh-services = import ./mesh-services-check.nix {

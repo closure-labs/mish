@@ -77,6 +77,14 @@ pkgs.testers.nixosTest {
     ca = gateway.succeed("cat /run/test-event-certificate.pem")
     client.succeed("date -s @" + gateway.succeed("date +%s").strip())
     client.succeed("printf %s " + shlex.quote(ca) + " > /run/event-ca.pem")
+    gateway.wait_until_succeeds("ip -4 address show dev eventlan | grep -F '192.168.17.2/'")
+
+    report = json.loads(gateway.succeed("mish-event preflight --json"))
+    assert report["ok"], report
+    assert report["event_id"] == "${eventId}"
+    assert report["backhaul"] is None
+    gateway.succeed("! mountpoint -q /run/mish-event")
+    gateway.fail("mish-event radio-status")
 
     enrollment = json.loads(gateway.succeed("mish-event enroll --json"))
     assert enrollment == {
@@ -97,9 +105,17 @@ pkgs.testers.nixosTest {
     client.fail("curl -sS --max-time 2 --cacert /run/event-ca.pem https://192.168.17.2/relay")
     gateway.fail("runuser -u nobody -- curl -fsS --unix-socket /run/mish-event/hook/gateway.sock http://localhost/status")
     client.succeed("${wire} --check-web")
+    status = json.loads(gateway.succeed("mish-event status --json"))
+    assert status["event"] == enrollment
+    assert status["unit"]["ActiveState"] == "active"
+    assert status["relay"]["active"] is True
+    assert status["backhaul"] is None
 
     gateway.succeed("mish-event reset")
     gateway.succeed("! mountpoint -q /run/mish-event")
+    stopped = json.loads(gateway.succeed("mish-event status --json"))
+    assert stopped["unit"]["ActiveState"] == "inactive"
+    assert stopped["relay"] is None and stopped["backhaul"] is None
     gateway.succeed("mish-event start")
     gateway.wait_for_unit("mish-event-edge.service")
     client.wait_until_succeeds("curl -fsS --max-time 2 --cacert /run/event-ca.pem https://${hostName}/relay")

@@ -211,6 +211,13 @@ def exercise(site_a, site_b, bridge_b, expires, clients):
         and site.status().get("counters_since_start", {}).get("peer_receipt_accepted") == 2
         for site in (site_a, site_b)
     ))
+    for site in (site_a, site_b):
+        transfers = site.status()["peer_transfers_since_start"]
+        latency = transfers["receipt_latency_ms"]
+        assert transfers["attempts"] >= 2
+        if transfers["retries"] == 0:
+            assert latency["samples"] == 2
+            assert 0 <= latency["min"] <= latency["mean"] <= latency["max"]
     inbox_b.close()
     stop(bridge_b)
     wait_for("remote link disappearance", lambda: site_a.status().get("peer_connected") is False)

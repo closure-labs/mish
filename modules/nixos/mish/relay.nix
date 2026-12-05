@@ -143,18 +143,61 @@ let
       relay = relayUrl;
     }
   );
+  preflightConfig = pkgs.writeText "mish-event-preflight.json" (
+    builtins.toJSON {
+      event_id = cfg.eventId;
+      starts_at = cfg.startsAt;
+      expires_at = cfg.expiresAt;
+      relay_url = relayUrl;
+      inherit (cfg) address interface;
+      certificate_file = cfg.tls.certificateFile;
+      key_file = cfg.tls.keyFile;
+      backhaul =
+        if backhaul.enable then
+          {
+            inherit (rnode) device;
+            identity_file = backhaul.identityFile;
+            peer_identity = backhaul.peerIdentity;
+            frequency_hz = rnode.frequency;
+            bandwidth_hz = rnode.bandwidth;
+            spreading_factor = rnode.spreadingFactor;
+            coding_rate = rnode.codingRate;
+            tx_power_dbm = rnode.txPower;
+            short_airtime_percent = rnode.shortAirtimePercent;
+            long_airtime_percent = rnode.longAirtimePercent;
+          }
+        else
+          null;
+    }
+  );
+  operatorPython = pkgs.python3.withPackages (ps: [ ps.cryptography ]);
+  preflight = pkgs.writeShellScript "mish-event-preflight" ''
+    exec ${operatorPython}/bin/python ${../../../apps/mish-event/preflight.py} "$@"
+  '';
+  radioStatus = pkgs.writeShellScript "mish-event-radio-status" ''
+    exec ${pkgs.python3}/bin/python ${../../../apps/mish-event/radio_status.py} "$@"
+  '';
   operator = pkgs.writeShellApplication {
     name = "mish-event";
     runtimeInputs = [
       pkgs.coreutils
       pkgs.curl
+      pkgs.iproute2
+      pkgs.jq
       pkgs.qrencode
       pkgs.systemd
       pkgs.util-linux
-    ];
+    ]
+    ++ lib.optional backhaul.enable cfg.gatewayPackage;
     runtimeEnv = {
       MISH_EVENT_ENROLLMENT = toString enrollment;
       MISH_EVENT_MOUNT_UNIT = eventMount;
+      MISH_EVENT_PREFLIGHT = toString preflight;
+      MISH_EVENT_PREFLIGHT_CONFIG = toString preflightConfig;
+    }
+    // lib.optionalAttrs backhaul.enable {
+      MISH_EVENT_RADIO_STATUS = toString radioStatus;
+      MISH_EVENT_RADIO_CONFIG = "${eventPath}/gateway/reticulum/config";
     };
     text = builtins.readFile ../../../apps/mish-event/operator.sh;
   };

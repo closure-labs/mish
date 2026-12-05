@@ -12,16 +12,21 @@ import sys
 from tempfile import TemporaryDirectory
 import threading
 import time
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 import uuid
 
 from gateway import (
+    ACK,
     MAX_EVENT_BYTES,
     Outbox,
     PRIVATE_KIND,
     PUBLIC_KIND,
+    ReticulumLink,
     Settings,
+    load_identity,
     pack_event,
     unpack_event,
 )
@@ -93,6 +98,123 @@ class OutboxTests(unittest.TestCase):
         wire = pack_event(self.settings.scope, self.outbox.due(100))
         self.assertEqual(unpack_event(self.settings, wire, 105), (event["id"], event, True))
         self.assertIsNone(self.outbox.due(105))
+
+
+class IdentityTests(unittest.TestCase):
+    def test_loads_only_a_complete_private_identity(self):
+        identity = Mock(KEYSIZE=512)
+        rns = SimpleNamespace(Identity=identity)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "identity"
+            with self.assertRaises(ValueError):
+                load_identity(rns, path)
+            for contents in (b"", b"A" * 63, b"A" * 65):
+                path.write_bytes(contents)
+                with self.assertRaises(ValueError):
+                    load_identity(rns, path)
+            identity.from_bytes.assert_not_called()
+
+            private_key = b"A" * 64
+            path.write_bytes(private_key)
+            self.assertIs(load_identity(rns, path), identity.from_bytes.return_value)
+            identity.from_bytes.assert_called_once_with(private_key)
+            self.assertEqual(path.read_bytes(), private_key)
+
+
+class PeerTransferTests(unittest.TestCase):
+    def setUp(self):
+        settings = SimpleNamespace(
+            peer_identity=b"b" * 16, scope="test-event",
+            wire_bytes_per_minute=4096, resource_timeout_seconds=35,
+        )
+        self.rns = SimpleNamespace(Destination=Mock(), Resource=Mock(COMPLETE="complete"))
+        self.transport = ReticulumLink(self.rns, settings, SimpleNamespace(hash=b"a" * 16))
+        self.link = Mock()
+        self.transport.link = self.link
+        self.transport.authenticated = True
+        self.transport.ready = True
+
+    def send(self, number, now, started_ns, *, retry=False):
+        event_id = f"{number:064x}"
+        resource = Mock(status="sending")
+        self.rns.Resource.return_value = resource
+        with patch("gateway.time.monotonic_ns", return_value=started_ns):
+            self.transport.send(event_id, b"payload", now, now + 60, retry=retry)
+        return bytes.fromhex(event_id), resource
+
+    def acknowledge(self, event_id, code):
+        self.transport.packet_received(self.link, ACK + event_id + code)
+
+    def metrics(self):
+        return self.transport.status()["peer_transfers_since_start"]
+
+    def test_measures_only_accepted_or_duplicate_peer_receipts(self):
+        empty = {"samples": 0, "last": None, "min": None, "max": None, "mean": None}
+        self.assertEqual(self.metrics()["receipt_latency_ms"], empty)
+
+        accepted, _ = self.send(1, 10, 10_000_000_000)
+        with patch("gateway.time.monotonic_ns", return_value=10_250_000_000) as clock:
+            self.acknowledge(b"x" * 32, b"a")
+            self.acknowledge(accepted, b"a")
+            self.acknowledge(accepted, b"a")
+            clock.assert_called_once_with()
+        self.assertEqual(self.transport.receipt(), (accepted.hex(), "accepted"))
+        self.assertIsNone(self.transport.receipt())
+
+        duplicate, _ = self.send(2, 20, 20_000_000_000)
+        with patch("gateway.time.monotonic_ns", return_value=20_150_000_000):
+            self.acknowledge(duplicate, b"d")
+
+        rejected, _ = self.send(3, 30, 30_000_000_000)
+        with patch("gateway.time.monotonic_ns") as clock:
+            self.acknowledge(rejected, b"r")
+            clock.assert_not_called()
+
+        metrics = self.metrics()
+        self.assertEqual(metrics["attempts"], 3)
+        self.assertEqual(metrics["retries"], 0)
+        self.assertEqual(metrics["receipt_latency_ms"], {
+            "samples": 2, "last": 150.0, "min": 150.0, "max": 250.0, "mean": 200.0,
+        })
+        self.assertNotIn(accepted.hex(), json.dumps(metrics))
+
+    def test_late_acknowledgements_during_retries_remain_unmeasured(self):
+        event_id, overdue = self.send(1, 10, 10_000_000_000)
+        self.transport.tick(45)
+        overdue.cancel.assert_called_once_with()
+        retried, _ = self.send(1, 50, 50_000_000_000, retry=True)
+        self.assertEqual(retried, event_id)
+        with patch("gateway.time.monotonic_ns") as clock:
+            self.acknowledge(event_id, b"d")
+            clock.assert_not_called()
+
+        self.assertEqual(self.transport.receipt(), (event_id.hex(), "duplicate"))
+        metrics = self.metrics()
+        self.assertEqual(metrics["attempts"], 2)
+        self.assertEqual(metrics["retries"], 1)
+        self.assertEqual(metrics["ack_timeouts"], 1)
+        self.assertEqual(metrics["receipt_latency_ms"]["samples"], 0)
+
+    def test_separates_timeout_failure_and_link_interruption(self):
+        _, overdue = self.send(1, 10, 10_000_000_000)
+        overdue.cancel.side_effect = lambda: self.transport.sent(overdue)
+        self.transport.tick(45)
+        overdue.cancel.assert_called_once_with()
+        self.assertEqual(self.metrics()["resource_failures"], 0)
+
+        _, failed = self.send(2, 50, 50_000_000_000)
+        failed.status = "failed"
+        self.transport.sent(failed)
+
+        self.send(3, 60, 60_000_000_000)
+        self.transport.closed(self.link)
+
+        metrics = self.metrics()
+        self.assertEqual(metrics["attempts"], 3)
+        self.assertEqual(metrics["ack_timeouts"], 1)
+        self.assertEqual(metrics["resource_failures"], 1)
+        self.assertEqual(metrics["link_interruptions"], 1)
+        self.assertEqual(metrics["receipt_latency_ms"]["samples"], 0)
 
 
 class RelayHandler(BaseHTTPRequestHandler):
@@ -291,7 +413,9 @@ class ReticulumSimulation(unittest.TestCase):
         self.wait_until(lambda: delayed["id"] in self.relays[1].ingested)
         self.assertNotIn(expired["id"], self.relays[1].ingested)
         self.wait_until(lambda: self.status(0).get("queue_size") == 0)
-        self.assertEqual(self.status(0)["counters_since_start"].get("peer_receipt_accepted"), 2)
+        status = self.status(0)
+        self.assertEqual(status["counters_since_start"].get("peer_receipt_accepted"), 2)
+        self.assertEqual(status["peer_transfers_since_start"]["receipt_latency_ms"]["samples"], 2)
 
 
 if __name__ == "__main__":
