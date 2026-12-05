@@ -415,19 +415,27 @@ lib.genAttrs linuxSystems (
         pkgs.runCommand "mish-event-backhaul-check"
           {
             nativeBuildInputs = [
+              pkgs.caddy
+              pkgs.openssl
               (pkgs.python3.withPackages (ps: [
                 ps.coincurve
+                ps.cryptography
                 ps.rns
                 ps.websockets
               ]))
             ];
           }
           ''
-            mkdir -p test/apps/mish-event test/tests
+            mkdir -p test/apps/mish-event test/tests test/clients/fixtures
             cp ${../apps/mish-event/gateway.py} test/apps/mish-event/gateway.py
+            cp ${../apps/mish-event/field_probe.py} test/apps/mish-event/field_probe.py
+            cp ${../apps/mish-event/field_probe_test.py} test/apps/mish-event/field_probe_test.py
+            cp ${../clients/fixtures/local-event-v1.json} test/clients/fixtures/local-event-v1.json
             cp ${../tests/event-backhaul.py} test/tests/event-backhaul.py
             cp ${../tests/event-relay-wire.py} test/tests/event-relay-wire.py
-            python test/tests/event-backhaul.py ${pkgs.mish-event-relay}/bin/nostr-rs-relay
+            python test/apps/mish-event/field_probe_test.py -v
+            python test/tests/event-backhaul.py ${pkgs.mish-event-relay}/bin/nostr-rs-relay \
+              --field-probe ${pkgs.mish-event-probe}/bin/mish-event-probe
             touch "$out"
           '';
       event-relay-vm = import ../tests/event-relay.nix { inherit pkgs self; };

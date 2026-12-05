@@ -38,6 +38,7 @@ in
     {
       default = pkgs.mish-control;
       mish-control = pkgs.mish-control;
+      mish-event-probe = pkgs.mish-event-probe;
     }
     // lib.optionalAttrs (builtins.elem system linuxSystems) {
       mish-event-relay = pkgs.mish-event-relay;
